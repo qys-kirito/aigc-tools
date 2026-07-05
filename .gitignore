@@ -1,0 +1,59 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 密钥与本地配置（切勿提交）
+.env
+.env.local
+*.pem
+*.key
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# 系统
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 大模型与生成产物（体积大 / 可能涉及版权）
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.onnx
+*.bin
+
+# ComfyUI / 本地输出目录
+ComfyUI/
+**/ComfyUI/output/
+
+# 临时与日志
+*.log
+*.tmp
+.cache/
+terminals/
+
+# Cursor / 本地资源（可选）
+assets/
+
+# Portfolio 原始大图（README 使用 *_web.jpg）
+docs/portfolio/*.png
+
+# 数据库与敏感数据
+*.db
+*.sqlite3

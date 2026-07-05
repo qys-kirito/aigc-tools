@@ -1,0 +1,4 @@
+table,schedule_type,title,subtitle,start_at,end_at,detail,tags,is_active,mode,period_label,floor_buff,enemy_info,recommended_tags,is_current
+game_schedule,卡池,角色活动跃迁,流萤,2026-06-18 10:00:00,2026-07-08 14:00:00,UP五星流萤；四星加拉赫/米沙/雪衣,流萤;角色跃迁;UP,1,,,,,,
+game_schedule,活动,巡星之礼,2.x版本签到,2026-06-18 10:00:00,2026-07-29 14:00:00,累计登录领取星琼,签到;星琼,1,,,,,,
+abyss_rotation,,,,2026-06-16 04:00:00,2026-06-30 04:00:00,,,,混沌回忆,3.2上期,击破后行动提前并提升暴伤,10层神主日;12层可可利亚,击破;巡猎;毁灭,1
