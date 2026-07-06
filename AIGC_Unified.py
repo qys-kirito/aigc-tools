@@ -12,17 +12,50 @@
 import os as _os
 import sys as _sys
 
+class _SuppressibleStderr:
+    """持久包装 stderr：导入库时临时丢弃输出，但不关闭 handler 绑定的流对象。"""
+    def __init__(self, real_stderr):
+        self._real = real_stderr
+        self._devnull = open(_os.devnull, "w")
+        self._active = real_stderr
+
+    def suppress(self):
+        self._active = self._devnull
+
+    def restore(self):
+        self._active = self._real
+
+    def write(self, data):
+        return self._active.write(data)
+
+    def flush(self):
+        self._active.flush()
+
+    def fileno(self):
+        return self._active.fileno()
+
+    def isatty(self):
+        return self._active.isatty()
+
+    @property
+    def closed(self):
+        return False
+
+    def __getattr__(self, name):
+        return getattr(self._active, name)
+
+
 class _TritonWarningSuppressor:
-    """临时重定向 stderr，屏蔽 triton 相关警告"""
+    """临时屏蔽 stderr 输出（triton 警告等）"""
     def __enter__(self):
-        self._stderr = _sys.stderr
-        self._devnull = open(_os.devnull, 'w')
-        _sys.stderr = self._devnull
+        _sys.stderr.suppress()
         return self
-    
+
     def __exit__(self, *args):
-        _sys.stderr = self._stderr
-        self._devnull.close()
+        _sys.stderr.restore()
+
+
+_sys.stderr = _SuppressibleStderr(_sys.stderr)
 
 # 在导入 diffusers（会触发 xformers）时屏蔽 stderr
 with _TritonWarningSuppressor():
