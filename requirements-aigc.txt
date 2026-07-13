@@ -1,0 +1,15 @@
+# AIGC / diffusers 推理依赖（不含 CUDA 版 torch 轮子）
+# 建议先安装：
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
+# 再：
+#   pip install -r requirements-aigc.txt
+
+diffusers>=0.27.0
+transformers>=4.38.0
+accelerate>=0.27.0
+safetensors>=0.4.0
+controlnet_aux>=0.0.7
+onnxruntime-gpu>=1.17.0
+mediapipe>=0.10.0
+pillow>=10.0.0
+numpy>=1.24.0

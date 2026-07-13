@@ -21,7 +21,8 @@
 - **平台**：阿里云 PAI  
 - **工具**：Kohya_ss  
 - **案例**：神里绫华角色 LoRA（`kamisato ayaka`），数据集 28 张，底模 anything-v5  
-- **验证**：有无 LoRA 生成效果差异明显（见下方对比图）
+- **验证**：同底模 / Prompt / Seed 开闭 LoRA（见 `docs/portfolio/`）  
+- **训练记录**：[`docs/portfolio/training_notes.md`](docs/portfolio/training_notes.md)
 
 ### 效果对比
 
@@ -29,7 +30,7 @@
 |---------|-------------------------------------|
 | ![无 LoRA](docs/portfolio/ayaka_without_lora_web.jpg) | ![有 LoRA](docs/portfolio/ayaka_with_lora_web.jpg) |
 
-参数记录见 `docs/portfolio/*.txt`。
+参数记录见 `docs/portfolio/ayaka_*.txt`。公平对比步骤见 [`docs/portfolio/fair_ab_checklist.md`](docs/portfolio/fair_ab_checklist.md)。
 
 ## 快速开始
 
@@ -39,7 +40,7 @@
 python -m venv .venv
 .venv\Scripts\activate
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
-pip install diffusers transformers accelerate safetensors controlnet_aux onnxruntime-gpu mediapipe pillow numpy
+pip install -r requirements-aigc.txt
 pip install -r requirements.txt
 ```
 
@@ -69,13 +70,13 @@ python AIGC_Unified.py
 ## 项目结构
 
 ```
-├── AIGC_Unified.py      # AIGC 主程序（SD / LoRA / ControlNet / Tagger）
-├── config.py            # 配置（API Key 等，从 .env 读取）
-├── llm_client.py        # LLM 客户端（Ollama / 百炼）
-├── generate_script.py   # 游戏文案生成（崩铁助手相关）
-├── docs/portfolio/      # LoRA 效果对比与参数记录
-├── .env.example         # 环境变量模板
-└── requirements.txt     # 基础依赖
+├── AIGC_Unified.py           # AIGC 主程序（SD / LoRA / ControlNet / Tagger）
+├── config.py                 # 配置（API Key 等，从 .env 读取）
+├── requirements-aigc.txt     # AIGC 推理依赖
+├── requirements.txt          # 其他模块依赖
+├── docs/portfolio/           # 效果对比、训练记录、复现清单
+├── .env.example
+└── ...
 ```
 
 ## 技术栈

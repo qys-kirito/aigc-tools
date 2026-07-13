@@ -1,0 +1,12 @@
+提示词: kamisato ayaka, 1girl, solo, long hair, looking at viewer, blue eyes, blue hair, hair ornament, upper body, masterpiece, best quality
+负面词: EasyNegative,badhandv4, blurry, ugly, deformed,EasyNegativeV2
+模型: anything-v5.safetensors
+LoRA: kamisato ayaka.safetensors (权重=0.8)
+ControlNet: Lineart（或 Canny / OpenPose，出图后改成实际类型）
+ControlNet scale: 0.7
+种子: 4165327690
+采样器: DPMSolverMultistep
+步数: 20
+CFG: 7.0
+分辨率: 768x768
+说明: 占位参数记录。按 controlnet_checklist.md 出图后，将控制图保存为 controlnet_lineart_input_web.jpg、成图为 controlnet_lineart_output_web.jpg，并改本文件名/字段与实际一致。

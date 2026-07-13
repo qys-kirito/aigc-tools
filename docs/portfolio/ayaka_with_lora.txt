@@ -1,7 +1,11 @@
-提示词: kamisato ayaka, 1girl, solo, long hair, breasts, looking at viewer, blush, smile, bangs, blue eyes, skirt, shirt, hair ornament, long sleeves, bow, ribbon, medium breasts, closed mouth, school uniform, blue hair, hair ribbon, white shirt, upper body, ponytail, flower, hair bow, sidelocks, pleated skirt, necktie, serafuku, alternate costume, indoors, blunt bangs, sailor collar, mole, blue skirt, mole under eye, window, black bow, chair, sunlight, desk, white sailor collar, blue necktie, classroom, stained glass, church
+提示词: kamisato ayaka, 1girl, solo, long hair, looking at viewer, blush, bangs, blue eyes, hair ornament, long sleeves, blue hair, hair ribbon, upper body, ponytail, sidelocks, blunt bangs, mole under eye, masterpiece, best quality
 负面词: EasyNegative,badhandv4, blurry, ugly, deformed,EasyNegativeV2
 模型: anything-v5.safetensors
 LoRA: kamisato ayaka.safetensors (权重=1.0)
 ControlNet 强度: 无
 种子: 4165327690
 采样器: DPMSolverMultistep
+步数: 20
+CFG: 7.0
+分辨率: 768x768
+说明: 公平 A/B 目标参数（与无 LoRA 仅开关不同）。若 jpg 仍为历史图，请按 fair_ab_checklist.md 重新出图后替换。

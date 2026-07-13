@@ -54,6 +54,9 @@ assets/
 # Portfolio 原始大图（README 使用 *_web.jpg）
 docs/portfolio/*.png
 
+# 求职/面试私有笔记（不公开）
+docs/private/
+
 # 数据库与敏感数据
 *.db
 *.sqlite3
