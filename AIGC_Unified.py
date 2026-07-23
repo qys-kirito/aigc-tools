@@ -57,6 +57,13 @@ class _TritonWarningSuppressor:
 
 _sys.stderr = _SuppressibleStderr(_sys.stderr)
 
+# 仅查看帮助时不加载 torch/diffusers（当前环境可能未装 GPU 依赖）
+if __name__ == "__main__" and any(arg in ("-h", "--help") for arg in _sys.argv[1:]):
+    from aigc.cli_args import build_arg_parser
+
+    build_arg_parser().print_help()
+    raise SystemExit(0)
+
 # 须在首次导入 torch / tensorflow / huggingface_hub 之前设置
 _os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 _os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")  # 压制 TF INFO/WARNING（含 oneDNN 提示）
@@ -76,6 +83,7 @@ with _TritonWarningSuppressor():
     )
 
     import csv
+    import functools
     import gc
     import os
     import re
@@ -175,6 +183,28 @@ def _patch_hf_hub_windows_symlink_race() -> None:
 _patch_hf_hub_windows_symlink_race()
 
 from config import CLOUD_IMG_API_KEY as _CONFIG_CLOUD_IMG_KEY, CLOUD_IMG_MODEL as _CONFIG_CLOUD_IMG_MODEL
+from aigc.persistence import (
+    append_manifest,
+    atomic_save_image,
+    atomic_write_json,
+    atomic_write_text,
+    read_manifest,
+    successful_batch_keys,
+)
+from aigc.settings import GenerationConfig, load_local_paths
+from aigc.geometry import (
+    box_iou as _box_iou,
+    clamp_box as _clamp_box,
+    nms_boxes as _nms_boxes,
+    round_dim as _round_dim,
+)
+from aigc.prompting import (
+    SENSITIVE_REPLACEMENTS as _SENSITIVE_REPLACEMENTS,
+    resolve_clip_skip as _resolve_clip_skip,
+    sanitize_prompt as _sanitize_prompt,
+    to_diffusers_clip_skip,
+)
+from aigc.seeds import build_output_paths, next_batch_seed, resolve_seed
 
 # 运行时可更新（交互输入 Key 时）
 CLOUD_IMG_API_KEY = _CONFIG_CLOUD_IMG_KEY
@@ -182,27 +212,12 @@ CLOUD_IMG_API_KEY = _CONFIG_CLOUD_IMG_KEY
 # ======================
 # SD 路径配置
 # ======================
-SD_MODEL_LIST = [
-    r"F:\software\ComfyUI-aki\ComfyUI-aki-v3\ComfyUI\models\checkpoints\anything-v5.safetensors",
-    r"F:\software\ComfyUI-aki\ComfyUI-aki-v3\ComfyUI\models\checkpoints\flat2DAnimerge_v3.0.safetensors",
-    r"F:\software\ComfyUI-aki\ComfyUI-aki-v3\ComfyUI\models\checkpoints\oukaStar_v1.0.safetensors",
-    # 精简版（去 EMA + 修正 CLIP 键）；原始 animefull-latest.ckpt 仍保留在同目录
-    r"F:\software\ComfyUI-aki\ComfyUI-aki-v3\ComfyUI\models\checkpoints\animefull-latest.diffusers.safetensors",
-    r"F:\software\ComfyUI-aki\ComfyUI-aki-v3\ComfyUI\models\checkpoints\counterfeitV30_v30.safetensors",
-    # SDXL（同目录；建议 ≥8GB 显存；6GB 请用 SD1.5）
-    r"F:\software\ComfyUI-aki\ComfyUI-aki-v3\ComfyUI\models\checkpoints\kohakuXL_alpha7.safetensors",
-    r"F:\software\ComfyUI-aki\ComfyUI-aki-v3\ComfyUI\models\checkpoints\sd_xl_base_1.0.safetensors",
-]
-
-LORA_LIST = [
-    r"F:\software\ComfyUI-aki\ComfyUI-aki-v3\ComfyUI\models\loras\kamisato ayaka.safetensors",
-    r"F:\software\ComfyUI-aki\ComfyUI-aki-v3\ComfyUI\models\loras\(v2)nilou-000004.safetensors",
-    r"F:\software\ComfyUI-aki\ComfyUI-aki-v3\ComfyUI\models\loras\hutaonew-v3-v100-000026.safetensors",
-    r"F:\software\ComfyUI-aki\ComfyUI-aki-v3\ComfyUI\models\loras\ganyu-v100.safetensors",
-]
+_LOCAL_PATHS = load_local_paths()
+SD_MODEL_LIST = _LOCAL_PATHS.checkpoints
+LORA_LIST = _LOCAL_PATHS.loras
 
 # ControlNet 配置: path=模型路径, config=diffusers配置仓库, preprocess=预处理方式, scale=可选单独强度
-CN_BASE = r"F:\software\ComfyUI-aki\ComfyUI-aki-v3\ComfyUI\models\controlnet"
+CN_BASE = _LOCAL_PATHS.controlnet_dir
 CONTROLNET_LIST = [
     {"name": "Canny 线稿",    "path": f"{CN_BASE}\\control_v11p_sd15_canny_fp16.safetensors",         "config": "lllyasviel/sd-controlnet-canny",       "preprocess": "canny",         "scale": 0.7},
     {"name": "OpenPose 姿态",  "path": f"{CN_BASE}\\control_v11p_sd15_openpose_fp16.safetensors",      "config": "lllyasviel/sd-controlnet-openpose",    "preprocess": "openpose",      "scale": 0.75},
@@ -222,9 +237,9 @@ CONTROLNET_LIST = [
 
 # 生成带时间戳的输出文件名,防止被覆盖
 timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-OUTPUT_NAME = rf"F:\software\ComfyUI-aki\ComfyUI-aki-v3\ComfyUI\output\img_{timestamp}.png"
-EMB_PATH = r"F:\software\ComfyUI-aki\ComfyUI-aki-v3\ComfyUI\models\embeddings"
-VAE_DIR = r"F:\software\ComfyUI-aki\ComfyUI-aki-v3\ComfyUI\models\vae"
+OUTPUT_NAME = os.path.join(_LOCAL_PATHS.output_dir, f"img_{timestamp}.png")
+EMB_PATH = _LOCAL_PATHS.embeddings_dir
+VAE_DIR = _LOCAL_PATHS.vae_dir
 # 默认推荐动漫 VAE（修 oukaStar 等发灰/偏色）；交互可选关闭或换其他
 DEFAULT_VAE_NAME = "animevae.pt"
 BASE_CONFIG_REPO = "runwayml/stable-diffusion-v1-5"
@@ -341,7 +356,7 @@ SCHEDULER_DESCRIPTIONS = {
 # ======================
 # WD Tagger 配置
 # ======================
-COMFYUI_MODEL_DIR = "F:/software/ComfyUI-aki/ComfyUI-aki-v3/ComfyUI/custom_nodes/ComfyUI-WD14-Tagger/models"
+COMFYUI_MODEL_DIR = _LOCAL_PATHS.wd_tagger_dir
 
 
 # ============================================================
@@ -364,6 +379,10 @@ class NavAction(Exception):
             raise ValueError(f"unknown nav action: {action}")
         self.action = action
         super().__init__(action)
+
+
+class LoRALoadError(RuntimeError):
+    """LoRA 权重加载失败；由流程层决定是否中止或继续。"""
 
 
 _NAV_HINT = "b=上一步  q=取消回主菜单"
@@ -1391,12 +1410,16 @@ def optimize_pipeline(pipe: Any, device: str) -> None:
                 print(f"[WARN] Sequential CPU Offload 失败: {str(e)[:50]}")
 
     # torch.compile UNet（可选，首次慢但后续每步快 20-40%）
+    # Windows 无 triton，即使误开 ENABLE_TORCH_COMPILE 也强制跳过
     if ENABLE_TORCH_COMPILE and device == "cuda":
-        try:
-            pipe.unet = torch.compile(pipe.unet, mode="reduce-overhead", fullgraph=True)
-            print("[OK] torch.compile UNet 已启用（首次推理需要额外编译时间）")
-        except Exception as e:
-            print(f"[WARN] torch.compile 失败（可忽略）: {str(e)[:60]}")
+        if sys.platform.startswith("win"):
+            print("[WARN] Windows 不支持 torch.compile/triton，已跳过")
+        else:
+            try:
+                pipe.unet = torch.compile(pipe.unet, mode="reduce-overhead", fullgraph=True)
+                print("[OK] torch.compile UNet 已启用（首次推理需要额外编译时间）")
+            except Exception as e:
+                print(f"[WARN] torch.compile 失败（可忽略）: {str(e)[:60]}")
 
 
 def load_embedding(pipe: Any, embedding_folder: str, device: str) -> None:
@@ -1452,38 +1475,41 @@ def load_embedding(pipe: Any, embedding_folder: str, device: str) -> None:
             # 显示所有 keys 用于调试
             print(f"  [INFO] Keys: {list(emb.keys())[:5]}{'...' if len(emb) > 5 else ''}")
 
-            # 遍历 embedding 中的每个 token
-            file_loaded = 0
+            # 先筛选，再一次扩容词表；避免每个 token 都复制整张 embedding 权重。
+            pending: list[tuple[str, torch.Tensor]] = []
+            vocab = pipe.tokenizer.get_vocab()
             for token_name, tensor in emb.items():
-                # 关键：检查是否为 Tensor 类型
                 if not isinstance(tensor, torch.Tensor):
                     print(f"  >> 跳过非Tensor数据: {token_name} (类型: {type(tensor).__name__})")
                     skipped_count += 1
                     continue
-                    
-                if token_name in pipe.tokenizer.get_vocab():
+                if token_name in vocab:
                     print(f"  >> 跳过：'{token_name}' 已存在于词表中")
                     skipped_count += 1
                     continue
+                pending.append((token_name, tensor))
 
-                tokens_added = pipe.tokenizer.add_tokens(token_name)
-                if tokens_added <= 0:
-                    print(f"  [WARN] 警告：'{token_name}' 添加token失败 (返回值: {tokens_added})")
-                    skipped_count += 1
-                    continue
-
-                pipe.text_encoder.resize_token_embeddings(len(pipe.tokenizer))
-                token_id = pipe.tokenizer.convert_tokens_to_ids(token_name)
-
+            file_loaded = 0
+            if pending:
+                added = pipe.tokenizer.add_tokens([name for name, _ in pending])
+                if added:
+                    pipe.text_encoder.resize_token_embeddings(len(pipe.tokenizer))
                 with torch.no_grad():
-                    # 处理不同维度的 tensor
-                    if tensor.dim() == 1:
-                        tensor = tensor.unsqueeze(0)
-                    pipe.text_encoder.get_input_embeddings().weight.data[token_id] = tensor[0].to(device)
-
-                loaded_count += 1
-                file_loaded += 1
-                print(f"  [OK] 加载成功: '{token_name}' (token_id: {token_id}, shape: {tensor.shape})")
+                    weights = pipe.text_encoder.get_input_embeddings().weight.data
+                    for token_name, tensor in pending:
+                        token_id = pipe.tokenizer.convert_tokens_to_ids(token_name)
+                        if token_id < 0:
+                            skipped_count += 1
+                            continue
+                        if tensor.dim() == 1:
+                            tensor = tensor.unsqueeze(0)
+                        weights[token_id] = tensor[0].to(device=device, dtype=weights.dtype)
+                        loaded_count += 1
+                        file_loaded += 1
+                        print(
+                            f"  [OK] 加载成功: '{token_name}' "
+                            f"(token_id: {token_id}, shape: {tensor.shape})"
+                        )
             
             if file_loaded == 0:
                 print(f"  [WARN] 该文件没有成功加载任何 embedding")
@@ -1533,7 +1559,7 @@ def load_loras(pipe: Any, loras: list[dict]) -> None:
         except Exception as e:
             print(f"[ERR] LoRA [{i}] 加载失败: {os.path.basename(lora_path)}")
             print(f"   错误信息: {e}")
-            sys.exit(1)
+            raise LoRALoadError(f"LoRA 加载失败: {lora_path}") from e
 
     # 设置各 adapter 的权重并融合进底模，然后卸掉 adapter，避免双重生效
     pipe.set_adapters(adapter_names, adapter_weights=adapter_scales)
@@ -1551,6 +1577,78 @@ def load_loras(pipe: Any, loras: list[dict]) -> None:
         except Exception:
             pass
     print(f"[OK] 已融合 {len(adapter_names)} 个 LoRA 并卸载 adapter，权重: {dict(zip(adapter_names, adapter_scales))}")
+
+
+_PIPELINE_CACHE: dict[tuple, tuple[Any, str, str | None, int]] = {}
+
+
+def _pipeline_cache_key(
+    model_path: str,
+    controlnets: list[dict] | None,
+    vae_path: str | None,
+    loras: list[dict] | None,
+    scheduler_type: str,
+) -> tuple:
+    return (
+        os.path.normcase(os.path.abspath(model_path)),
+        os.path.normcase(os.path.abspath(vae_path)) if vae_path else None,
+        tuple(
+            (
+                os.path.normcase(os.path.abspath(str(item.get("path", "")))),
+                str(item.get("config", "")),
+                float(item.get("scale", CONTROLNET_SCALE)),
+            )
+            for item in (controlnets or [])
+        ),
+        tuple(
+            (
+                os.path.normcase(os.path.abspath(str(item.get("path", "")))),
+                float(item.get("weight", 1.0)),
+            )
+            for item in (loras or [])
+        ),
+        scheduler_type,
+    )
+
+
+def build_pipeline(
+    model_path: str,
+    *,
+    controlnets: list[dict] | None = None,
+    vae_path: str | None = None,
+    loras: list[dict] | None = None,
+    scheduler_type: str = DEFAULT_SCHEDULER_TYPE,
+) -> tuple[Any, str, str | None, int]:
+    """统一加载并配置 SD pipeline，供单次与文件夹批量流程复用。"""
+
+    cache_key = _pipeline_cache_key(
+        model_path, controlnets, vae_path, loras, scheduler_type
+    )
+    cached = _PIPELINE_CACHE.get(cache_key)
+    if cached is not None:
+        print("[OK] 复用当前进程中已加载的相同模型配置")
+        return cached
+
+    device = get_device()
+    pipe = load_pipeline(model_path, device, controlnets)
+    resolved_vae = apply_vae(pipe, vae_path, device)
+    setup_scheduler(pipe, scheduler_type)
+    optimize_pipeline(pipe, device)
+    clip_skip = resolve_clip_skip(model_path)
+    if clip_skip > 1:
+        print(f"[OK] CLIP Skip = {clip_skip}（animefull/NovelAI 系建议 2）")
+
+    print("... 正在加载 Embedding...")
+    if is_sdxl_pipeline(pipe):
+        print("[INFO] SDXL 跳过 SD1.5 Embedding（不兼容）")
+    else:
+        load_embedding(pipe, EMB_PATH, device)
+    load_loras(pipe, loras or [])
+    bundle = (pipe, device, resolved_vae, clip_skip)
+    # 只保留一个配置，避免多个大模型同时占用显存；LoRA 已融合，key 必须包含权重。
+    _PIPELINE_CACHE.clear()
+    _PIPELINE_CACHE[cache_key] = bundle
+    return bundle
 
 
 def _ensure_controlnet_aux_package() -> str:
@@ -1732,7 +1830,8 @@ def prepare_control_images(
     """预处理控制图。预览文件在 save_batch_results 里按成图文件名对应保存。"""
     del preview_dir  # 兼容旧调用；正式预览与成图同名保存
     print(f"... 正在预处理控制图: {os.path.basename(control_image_path)}")
-    source_image = Image.open(control_image_path).convert("RGB")
+    with Image.open(control_image_path) as opened:
+        source_image = opened.convert("RGB").copy()
     control_images = []
 
     # Prompt 与全身姿态冲突时提醒（常见：portrait/bust 压过 OpenPose）
@@ -1788,78 +1887,12 @@ def prompt_seed() -> int:
             print(f"[ERR] 错误: 请输入有效的整数")
 
 
-def resolve_seed(seed: int) -> int:
-    if seed == -1:
-        seed = torch.randint(0, 2**32 - 1, (1,)).item()
-        print(f" 使用随机种子: {seed}")
-    else:
-        print(f" 使用指定种子: {seed}")
-    return seed
-
-
-def next_batch_seed(base_seed: int, batch_index: int, use_random: bool) -> int:
-    if use_random:
-        return torch.randint(0, 2**32 - 1, (1,)).item()
-    return base_seed + batch_index
-
-
-def _next_output_index(directory: str, name: str, ext: str) -> int:
-    """根据已有文件计算下一个可用序号。"""
-    if not os.path.isdir(directory):
-        return 1
-
-    max_index = 0
-    prefix = f"{name}_"
-    for filename in os.listdir(directory):
-        if not filename.startswith(prefix) or not filename.endswith(ext):
-            continue
-        suffix = filename[len(prefix) : -len(ext)]
-        if suffix.isdigit():
-            max_index = max(max_index, int(suffix))
-    return max_index + 1
-
-
-def build_output_paths(base_path: str, count: int) -> list[str]:
-    """生成简洁输出路径,如 img_1.png、img_2.png。"""
-    directory = os.path.dirname(base_path)
-    name, ext = os.path.splitext(os.path.basename(base_path))
-    start_index = _next_output_index(directory, name, ext)
-    return [
-        os.path.join(directory, f"{name}_{start_index + i}{ext}")
-        for i in range(count)
-    ]
+# 种子 / 输出路径 / CLIP Skip 逻辑迁移到 aigc 包（顶部已 re-export 兼容旧名字）
 
 
 def resolve_clip_skip(model_path: str | None = None) -> int:
-    """返回 WebUI/Kohya 风格的 clip_skip（1 或 2+）。"""
-    if CLIP_SKIP and CLIP_SKIP > 0:
-        return int(CLIP_SKIP)
-    name = os.path.basename(model_path or "").lower()
-    # AnyLoRA / Anything / NAI 系动漫底模训练与推理均建议 skip 2
-    if any(
-        k in name
-        for k in (
-            "animefull",
-            "novelai",
-            "nai-anime",
-            "nai_anime",
-            "anylora",
-            "anything",
-            "counterfeit",
-        )
-    ):
-        return 2
-    return 1
-
-
-def to_diffusers_clip_skip(webui_clip_skip: int) -> int | None:
-    """
-    WebUI clip_skip=2 → 用倒数第二层；
-    diffusers 的 clip_skip=1 才对应这一层（见 encode_prompt: hidden_states[-(clip_skip+1)]）。
-    """
-    if webui_clip_skip is None or webui_clip_skip <= 1:
-        return None
-    return webui_clip_skip - 1
+    """返回 WebUI/Kohya 风格的 clip_skip；CLIP_SKIP 全局值优先。"""
+    return _resolve_clip_skip(model_path, override=CLIP_SKIP)
 
 
 def _encode_text_with_clip_skip(text_encoder: Any, input_ids: torch.Tensor, clip_skip: int) -> torch.Tensor:
@@ -2034,15 +2067,15 @@ def generate_image(
             pipe_kwargs["image"] = control_images
             pipe_kwargs["controlnet_conditioning_scale"] = controlnet_scales
 
-    # 如果 strength < 1.0, 添加 strength 参数进行图生图
+    # 此函数加载的是 txt2img / ControlNet txt2img pipeline，没有 init image。
+    # StableDiffusionControlNetPipeline 不接受 strength；旧逻辑在选择 ControlNet 后
+    # 默认传 0.55，会直接触发 unexpected keyword argument。
     if strength < 1.0:
-        pipe_kwargs["strength"] = strength
+        print("   [WARN] 当前为文生图管线，已忽略仅适用于 img2img 的 strength")
 
     print(f"... 正在生成图片 ({width}x{height}){' [SDXL]' if sdxl else ''}...")
     if clip_skip > 1:
         print(f"   CLIP Skip: {clip_skip}")
-    if strength < 1.0:
-        print(f"   重绘强度: {strength}")
     if sdxl and device == "cuda":
         mode = _resolve_sdxl_offload_mode()
         if mode == "sequential":
@@ -2068,11 +2101,14 @@ def generate_image(
         torch.cuda.empty_cache()
 
     # 放大处理（upscale_size <= 0 或等于生成尺寸时跳过，节省时间）
-    if upscale_size and upscale_size > 0 and (width != upscale_size or height != upscale_size):
-        print(f"... 正在放大图片至 {upscale_size}x{upscale_size}...")
+    if upscale_size and upscale_size > 0 and max(width, height) != upscale_size:
+        scale = upscale_size / float(max(width, height))
+        target_width = max(1, int(round(width * scale)))
+        target_height = max(1, int(round(height * scale)))
+        print(f"... 正在等比放大图片至 {target_width}x{target_height}...")
         image = image.convert("RGB")
-        image = image.resize((upscale_size, upscale_size), Image.Resampling.LANCZOS)
-        print(f"[OK] 图片已从 {width}x{height} 放大至 {upscale_size}x{upscale_size}")
+        image = image.resize((target_width, target_height), Image.Resampling.LANCZOS)
+        print(f"[OK] 图片已从 {width}x{height} 放大至 {target_width}x{target_height}")
 
     return image
 
@@ -2154,9 +2190,18 @@ def save_generation_info(
     control_preview_paths: list[str] | None = None,
     vae_path: str | None = None,
     clip_skip: int = 1,
+    width: int = WIDTH,
+    height: int = HEIGHT,
+    upscale_size: int = 0,
+    output_width: int | None = None,
+    output_height: int | None = None,
+    source_image: str | None = None,
 ) -> None:
-    """保存生成参数到与图片同名的 .txt 文件。"""
+    """保存兼容文本参数和机器可读 JSON sidecar。"""
     info_path = os.path.splitext(output_path)[0] + ".txt"
+    json_path = os.path.splitext(output_path)[0] + ".json"
+    final_width = output_width or (upscale_size if upscale_size > 0 else width)
+    final_height = output_height or (upscale_size if upscale_size > 0 else height)
 
     lines = []
     lines.append(f"提示词: {prompt}")
@@ -2197,10 +2242,38 @@ def save_generation_info(
     lines.append(f"步数: {NUM_INFERENCE_STEPS}")
     lines.append(f"CFG: {GUIDANCE_SCALE}")
     lines.append(f"CLIP Skip: {clip_skip}")
-    lines.append(f"分辨率: {WIDTH}x{HEIGHT}")
+    lines.append(f"生成分辨率: {width}x{height}")
+    lines.append(f"输出分辨率: {final_width}x{final_height}")
+    lines.append(f"放大目标: {upscale_size if upscale_size > 0 else '无'}")
+    if source_image:
+        lines.append(f"源图片: {source_image}")
 
-    with open(info_path, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines))
+    atomic_write_text(info_path, "\n".join(lines) + "\n")
+    atomic_write_json(
+        json_path,
+        {
+            "schema_version": 1,
+            "output_path": os.path.abspath(output_path),
+            "source_image": os.path.abspath(source_image) if source_image else None,
+            "prompt": prompt,
+            "negative_prompt": negative_prompt,
+            "model_path": model_path,
+            "vae_path": vae_path,
+            "loras": loras,
+            "controlnets": controlnets or [],
+            "controlnet_scales": controlnet_scales or [],
+            "control_image_path": control_image_path,
+            "control_preview_paths": control_preview_paths or [],
+            "seed": seed,
+            "scheduler": scheduler_type,
+            "num_inference_steps": NUM_INFERENCE_STEPS,
+            "guidance_scale": GUIDANCE_SCALE,
+            "clip_skip": clip_skip,
+            "generation_size": {"width": width, "height": height},
+            "upscale_size": upscale_size,
+            "output_size": {"width": final_width, "height": final_height},
+        },
+    )
 
     print(f"[OK] 参数已保存: {info_path}")
 
@@ -2220,7 +2293,7 @@ def _save_control_previews_for_output(
         safe = re.sub(r"[^\w\-]+", "_", str(preprocess)).strip("_") or f"cn{i}"
         preview_path = f"{stem}_control_{safe}.png"
         try:
-            cimg.save(preview_path)
+            atomic_save_image(cimg, preview_path)
             saved.append(preview_path)
             print(f"[OK] 控制预览已对应保存: {preview_path}")
         except Exception as e:
@@ -2242,11 +2315,14 @@ def save_batch_results(
     control_images: list[Image.Image] | None = None,
     vae_path: str | None = None,
     clip_skip: int = 1,
+    width: int = WIDTH,
+    height: int = HEIGHT,
+    upscale_size: int = 0,
 ) -> None:
     print("\n 正在保存批量结果...")
     output_paths = build_output_paths(OUTPUT_NAME, len(results))
     for batch_index, ((image, _seed), output_path) in enumerate(zip(results, output_paths)):
-        image.save(output_path)
+        atomic_save_image(image, output_path)
         file_size_mb = os.path.getsize(output_path) / (1024 * 1024)
         print(f"[OK] [{batch_index + 1}/{len(results)}] {output_path} ({file_size_mb:.2f} MB)")
 
@@ -2267,6 +2343,11 @@ def save_batch_results(
             control_preview_paths=preview_paths,
             vae_path=vae_path,
             clip_skip=clip_skip,
+            width=width,
+            height=height,
+            upscale_size=upscale_size,
+            output_width=image.size[0],
+            output_height=image.size[1],
         )
 
 
@@ -2290,16 +2371,6 @@ def _ensure_mediapipe_model(model_path: str, url: str) -> str | None:
         return None
 
 
-def _clamp_box(
-    x1: int, y1: int, x2: int, y2: int, width: int, height: int
-) -> tuple[int, int, int, int]:
-    x1, y1 = max(0, x1), max(0, y1)
-    x2, y2 = min(width, x2), min(height, y2)
-    if x2 - x1 < 8 or y2 - y1 < 8:
-        return (0, 0, 0, 0)
-    return (x1, y1, x2, y2)
-
-
 def detect_faces(
     image: Image.Image, confidence_threshold: float = FACE_DETECTION_CONFIDENCE
 ) -> list[tuple[int, int, int, int]]:
@@ -2317,10 +2388,12 @@ def detect_faces(
             min_detection_confidence=confidence_threshold,
         )
         detector = vision.FaceDetector.create_from_options(options)
-        img_rgb = np.ascontiguousarray(np.array(image.convert("RGB")))
-        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=img_rgb)
-        result = detector.detect(mp_image)
-        detector.close()
+        try:
+            img_rgb = np.ascontiguousarray(np.array(image.convert("RGB")))
+            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=img_rgb)
+            result = detector.detect(mp_image)
+        finally:
+            detector.close()
 
         boxes = []
         w, h = image.size
@@ -2354,38 +2427,6 @@ def detect_hands(
         return boxes
     print("  [NOTE] YOLO 未检出手指，尝试 MediaPipe Hands…")
     return _detect_hands_mediapipe(image, confidence_threshold)
-
-
-def _box_iou(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
-    ax1, ay1, ax2, ay2 = a
-    bx1, by1, bx2, by2 = b
-    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
-    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
-    iw, ih = max(0, ix2 - ix1), max(0, iy2 - iy1)
-    inter = iw * ih
-    if inter <= 0:
-        return 0.0
-    area_a = max(0, ax2 - ax1) * max(0, ay2 - ay1)
-    area_b = max(0, bx2 - bx1) * max(0, by2 - by1)
-    union = area_a + area_b - inter
-    return inter / union if union > 0 else 0.0
-
-
-def _nms_boxes(
-    scored_boxes: list[tuple[tuple[int, int, int, int], float]],
-    iou_thresh: float,
-    max_keep: int,
-) -> list[tuple[int, int, int, int]]:
-    """按置信度降序做 NMS，最多保留 max_keep 个框。"""
-    ordered = sorted(scored_boxes, key=lambda x: x[1], reverse=True)
-    kept: list[tuple[tuple[int, int, int, int], float]] = []
-    for box, score in ordered:
-        if any(_box_iou(box, k[0]) >= iou_thresh for k in kept):
-            continue
-        kept.append((box, score))
-        if len(kept) >= max_keep:
-            break
-    return [b for b, _ in kept]
 
 
 def _detect_hands_yolo(
@@ -2454,10 +2495,12 @@ def _detect_hands_mediapipe(
             min_tracking_confidence=confidence_threshold,
         )
         landmarker = vision.HandLandmarker.create_from_options(options)
-        img_rgb = np.ascontiguousarray(np.array(image.convert("RGB")))
-        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=img_rgb)
-        result = landmarker.detect(mp_image)
-        landmarker.close()
+        try:
+            img_rgb = np.ascontiguousarray(np.array(image.convert("RGB")))
+            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=img_rgb)
+            result = landmarker.detect(mp_image)
+        finally:
+            landmarker.close()
 
         boxes = []
         w, h = image.size
@@ -2484,10 +2527,6 @@ def _make_img2img_pipe(pipe: Any) -> Any:
     if is_sdxl_pipeline(pipe):
         return StableDiffusionXLImg2ImgPipeline.from_pipe(pipe)
     return StableDiffusionImg2ImgPipeline.from_pipe(pipe)
-
-
-def _round_dim(value: int, multiple: int = 8) -> int:
-    return max(multiple, (value // multiple) * multiple)
 
 
 def _paste_with_feather(
@@ -2812,11 +2851,6 @@ def aigc_generate(prompt: str | None = None) -> None:
     def _step_scheduler(state: dict) -> str:
         return select_scheduler()
 
-    def _step_strength(state: dict) -> float:
-        if not (state.get("ControlNet") or []):
-            return 1.0
-        return prompt_img2img_strength()
-
     def _step_upscale(state: dict) -> int:
         model_path = state["底模"]
         sdxl = is_sdxl_model(model_path)
@@ -2864,7 +2898,6 @@ def aigc_generate(prompt: str | None = None) -> None:
             ("批量数量", _step_batch),
             ("种子", _step_seed),
             ("采样器", _step_scheduler),
-            ("图生图强度", _step_strength),
             ("放大", _step_upscale),
             ("ADetailer", _step_adetailer),
             ("确认生成", _step_confirm),
@@ -2891,28 +2924,20 @@ def aigc_generate(prompt: str | None = None) -> None:
     batch_count = cfg["批量数量"]
     seed_value = cfg["种子"]
     scheduler_type = cfg["采样器"]
-    strength = cfg["图生图强度"]
+    strength = 1.0
     upscale_size = cfg["放大"]
     adetailer_mode = cfg["ADetailer"]
 
     if not validate_paths(model_path, selected_loras, selected_controlnets, control_image_path):
         return
 
-    device = get_device()
-    pipe = load_pipeline(model_path, device, selected_controlnets)
-    vae_path = apply_vae(pipe, vae_path, device)
-    setup_scheduler(pipe, scheduler_type)
-    optimize_pipeline(pipe, device)
-    clip_skip = resolve_clip_skip(model_path)
-    if clip_skip > 1:
-        print(f"[OK] CLIP Skip = {clip_skip}（animefull/NovelAI 系建议 2）")
-
-    print("... 正在加载 Embedding...")
-    if sdxl:
-        print("[INFO] SDXL 跳过 SD1.5 Embedding（不兼容）")
-    else:
-        load_embedding(pipe, EMB_PATH, device)
-    load_loras(pipe, selected_loras)
+    pipe, device, vae_path, clip_skip = build_pipeline(
+        model_path,
+        controlnets=selected_controlnets,
+        vae_path=vae_path,
+        loras=selected_loras,
+        scheduler_type=scheduler_type,
+    )
 
     control_images = None
     controlnet_scales = None
@@ -2929,60 +2954,190 @@ def aigc_generate(prompt: str | None = None) -> None:
 
     base_seed = resolve_seed(seed_value)
 
-    try:
-        results = generate_batch(
-            pipe,
-            device=device,
-            base_seed=base_seed,
-            batch_count=batch_count,
-            width=gen_width,
-            height=gen_height,
-            upscale_size=upscale_size,
-            control_images=control_images,
-            controlnet_scales=controlnet_scales,
-            scheduler_type=scheduler_type,
-            strength=strength,
-            clip_skip=clip_skip,
-        )
-        if adetailer_mode != "off":
-            fixed_results = []
-            for idx, (img, seed) in enumerate(results, start=1):
-                print(f"... ADetailer 处理第 {idx}/{len(results)} 张 (seed={seed})")
-                fixed_results.append(
-                    (
-                        apply_adetailer(
-                            pipe,
-                            img,
-                            device,
-                            seed,
-                            adetailer_mode,
-                            base_prompt=PROMPT,
-                            clip_skip=clip_skip,
-                        ),
-                        seed,
-                    )
+    output_paths = build_output_paths(OUTPUT_NAME, batch_count)
+    success_count = 0
+    fail_count = 0
+    use_random_seed = seed_value == -1
+    print("开始流式生成：每张完成后立即保存")
+    for batch_index, output_path in enumerate(output_paths):
+        seed = next_batch_seed(base_seed, batch_index, use_random_seed)
+        print(f"\n--- 第 {batch_index + 1}/{batch_count} 张 | 种子: {seed} ---")
+        try:
+            image = generate_image(
+                pipe,
+                device=device,
+                seed=seed,
+                width=gen_width,
+                height=gen_height,
+                upscale_size=upscale_size,
+                control_images=control_images,
+                controlnet_scales=controlnet_scales,
+                strength=strength,
+                clip_skip=clip_skip,
+            )
+            if adetailer_mode != "off":
+                print(f"... ADetailer 处理第 {batch_index + 1}/{batch_count} 张")
+                image = apply_adetailer(
+                    pipe,
+                    image,
+                    device,
+                    seed,
+                    adetailer_mode,
+                    base_prompt=PROMPT,
+                    clip_skip=clip_skip,
                 )
-            results = fixed_results
 
-        save_batch_results(
-            results,
-            prompt=PROMPT,
-            negative_prompt=NEGATIVE_PROMPT,
-            model_path=model_path,
-            loras=selected_loras,
-            controlnet_scales=controlnet_scales,
-            scheduler_type=scheduler_type,
-            controlnets=selected_controlnets,
-            control_image_path=control_image_path,
-            control_images=control_images,
-            vae_path=vae_path,
-            clip_skip=clip_skip,
+            atomic_save_image(image, output_path)
+            preview_paths = _save_control_previews_for_output(
+                output_path, control_images, selected_controlnets
+            )
+            save_generation_info(
+                output_path,
+                prompt=PROMPT,
+                negative_prompt=NEGATIVE_PROMPT,
+                model_path=model_path,
+                loras=selected_loras,
+                controlnet_scales=controlnet_scales,
+                seed=seed,
+                scheduler_type=scheduler_type,
+                controlnets=selected_controlnets,
+                control_image_path=control_image_path,
+                control_preview_paths=preview_paths,
+                vae_path=vae_path,
+                clip_skip=clip_skip,
+                width=gen_width,
+                height=gen_height,
+                upscale_size=upscale_size,
+                output_width=image.size[0],
+                output_height=image.size[1],
+            )
+            print(f"[OK] 已保存: {output_path}")
+            success_count += 1
+        except Exception as e:
+            print(f"[ERR] 第 {batch_index + 1} 张生成失败: {e}")
+            traceback.print_exc()
+            fail_count += 1
+        finally:
+            if device == "cuda":
+                torch.cuda.empty_cache()
+
+    print(f"\n全部完成：成功 {success_count} 张，失败 {fail_count} 张")
+
+
+def aigc_generate_from_config(cfg: GenerationConfig) -> None:
+    """非交互：按 GenerationConfig 生图（供 CLI / 脚本复用）。"""
+    global PROMPT, NEGATIVE_PROMPT
+
+    PROMPT = cfg.prompt
+    NEGATIVE_PROMPT = cfg.negative_prompt or NEGATIVE_PROMPT
+    model_path = cfg.model_path
+    if not confirm_sdxl_usage(model_path):
+        raise RuntimeError("已取消 SDXL 加载")
+    sdxl = is_sdxl_model(model_path)
+    gen_width = cfg.width or ((WIDTH_SDXL, HEIGHT_SDXL)[0] if sdxl else WIDTH)
+    gen_height = cfg.height or ((WIDTH_SDXL, HEIGHT_SDXL)[1] if sdxl else HEIGHT)
+    if sdxl:
+        gen_width, gen_height = cfg.width or WIDTH_SDXL, cfg.height or HEIGHT_SDXL
+    selected_loras = list(cfg.loras or [])
+    selected_controlnets = [] if sdxl else list(cfg.controlnets or [])
+    control_image_path = None if sdxl else cfg.control_image_path
+    vae_path = None if sdxl else cfg.vae_path
+    batch_count = max(1, int(cfg.batch_count or 1))
+    seed_value = int(cfg.seed)
+    scheduler_type = cfg.scheduler or DEFAULT_SCHEDULER_TYPE
+    upscale_size = int(cfg.upscale_size or 0)
+    adetailer_mode = cfg.adetailer_mode or "off"
+
+    if not validate_paths(model_path, selected_loras, selected_controlnets, control_image_path):
+        raise FileNotFoundError("模型/LoRA/ControlNet/控制图路径校验失败")
+
+    pipe, device, vae_path, clip_skip = build_pipeline(
+        model_path,
+        controlnets=selected_controlnets,
+        vae_path=vae_path,
+        loras=selected_loras,
+        scheduler_type=scheduler_type,
+    )
+    if cfg.clip_skip and cfg.clip_skip > 0:
+        clip_skip = int(cfg.clip_skip)
+
+    control_images = None
+    controlnet_scales = None
+    if selected_controlnets and control_image_path:
+        control_images = prepare_control_images(
+            control_image_path,
+            selected_controlnets,
+            gen_width,
+            gen_height,
+            preview_dir=os.path.dirname(OUTPUT_NAME) or ".",
         )
-        print(f"\n 全部完成，共生成 {len(results)} 张图片")
-    except Exception as e:
-        print(f"[ERR] 生成失败: {e}")
-        traceback.print_exc()
-        return
+        controlnet_scales = get_controlnet_scales(selected_controlnets)
+
+    base_seed = resolve_seed(seed_value)
+    use_random_seed = seed_value == -1
+    output_paths = build_output_paths(OUTPUT_NAME, batch_count)
+    success_count = 0
+    fail_count = 0
+    for batch_index, output_path in enumerate(output_paths):
+        seed = next_batch_seed(base_seed, batch_index, use_random_seed)
+        print(f"\n--- 第 {batch_index + 1}/{batch_count} 张 | 种子: {seed} ---")
+        try:
+            image = generate_image(
+                pipe,
+                device=device,
+                seed=seed,
+                width=gen_width,
+                height=gen_height,
+                upscale_size=upscale_size,
+                control_images=control_images,
+                controlnet_scales=controlnet_scales,
+                strength=1.0,
+                clip_skip=clip_skip,
+            )
+            if adetailer_mode != "off":
+                image = apply_adetailer(
+                    pipe,
+                    image,
+                    device,
+                    seed,
+                    adetailer_mode,
+                    base_prompt=PROMPT,
+                    clip_skip=clip_skip,
+                )
+            atomic_save_image(image, output_path)
+            preview_paths = _save_control_previews_for_output(
+                output_path, control_images, selected_controlnets
+            )
+            save_generation_info(
+                output_path,
+                prompt=PROMPT,
+                negative_prompt=NEGATIVE_PROMPT,
+                model_path=model_path,
+                loras=selected_loras,
+                controlnet_scales=controlnet_scales,
+                seed=seed,
+                scheduler_type=scheduler_type,
+                controlnets=selected_controlnets,
+                control_image_path=control_image_path,
+                control_preview_paths=preview_paths,
+                vae_path=vae_path,
+                clip_skip=clip_skip,
+                width=gen_width,
+                height=gen_height,
+                upscale_size=upscale_size,
+                output_width=image.size[0],
+                output_height=image.size[1],
+            )
+            print(f"[OK] 已保存: {output_path}")
+            success_count += 1
+        except Exception as e:
+            print(f"[ERR] 第 {batch_index + 1} 张生成失败: {e}")
+            traceback.print_exc()
+            fail_count += 1
+        finally:
+            if device == "cuda":
+                torch.cuda.empty_cache()
+    print(f"\n全部完成：成功 {success_count} 张，失败 {fail_count} 张")
 
 
 # ============================================================
@@ -3022,6 +3177,9 @@ def get_installed_models():
     return models
 
 
+_WD_SESSION_CACHE: dict[str, Any] = {}
+
+
 def _load_wd_onnx_session(model_name: str, *, quiet: bool = False):
     """加载 WD Tagger ONNX 会话（屏蔽 CUDA 检测 stderr 噪音）。"""
     import onnxruntime as ort
@@ -3038,6 +3196,12 @@ def _load_wd_onnx_session(model_name: str, *, quiet: bool = False):
             print(f"[ERR] 错误: 标签文件不存在: {csv_path}")
         return None, None, None
 
+    cached = _WD_SESSION_CACHE.get(os.path.abspath(model_path))
+    if cached is not None:
+        if not quiet:
+            print(f"[OK] 复用已加载的 ONNX 模型: {model_name}")
+        return cached, csv_path, model_path
+
     if not quiet:
         print(f"\n正在加载模型: {model_name}")
         print("   正在初始化 ONNX Runtime（CUDA 检测中）...")
@@ -3052,6 +3216,7 @@ def _load_wd_onnx_session(model_name: str, *, quiet: bool = False):
     finally:
         os.dup2(old_stderr_fd, 2)
         os.close(old_stderr_fd)
+    _WD_SESSION_CACHE[os.path.abspath(model_path)] = session
 
     if not quiet:
         if "CUDAExecutionProvider" in session.get_providers():
@@ -3063,6 +3228,7 @@ def _load_wd_onnx_session(model_name: str, *, quiet: bool = False):
     return session, csv_path, model_path
 
 
+@functools.lru_cache(maxsize=8)
 def _load_wd_tag_list(csv_path: str) -> tuple[list[str], int | None, int | None]:
     tags: list[str] = []
     general_index = None
@@ -3089,7 +3255,8 @@ def _prepare_wd_input(image_path: str, session, *, quiet: bool = False):
 
     if not quiet:
         print(f"正在加载图片: {image_path}")
-    image = Image.open(image_path).convert("RGB")
+    with Image.open(image_path) as opened:
+        image = opened.convert("RGB").copy()
     if not quiet:
         print(f"图片尺寸: {image.size}")
         print("正在预处理图片...")
@@ -3528,7 +3695,8 @@ def batch_generate_from_folder() -> None:
             pass
         print("[ERR] 错误: 请输入大于等于 1 的整数")
     scheduler_type = select_scheduler()
-    strength = prompt_img2img_strength() if selected_controlnets else 1.0
+    seed_value = prompt_seed()
+    strength = 1.0
     upscale_size = prompt_upscale_size(gen_width, gen_height)
     adetailer_mode = prompt_adetailer_config()
 
@@ -3542,6 +3710,7 @@ def batch_generate_from_folder() -> None:
     print(f"  放大尺寸: {upscale_size if upscale_size > 0 else '不放大'}")
     print(f"  WD Tagger: {tagger_model}")
     print(f"  SD 模型: {os.path.basename(model_path)}")
+    print(f"  种子: {seed_value}")
     print(f"  VAE: {os.path.basename(vae_path) if vae_path else '内嵌'}")
     if selected_loras:
         for l in selected_loras:
@@ -3555,21 +3724,13 @@ def batch_generate_from_folder() -> None:
     if not validate_paths(model_path, selected_loras, selected_controlnets, control_image_path):
         return
 
-    device = get_device()
-    pipe = load_pipeline(model_path, device, selected_controlnets)
-    vae_path = apply_vae(pipe, vae_path, device)
-    setup_scheduler(pipe, scheduler_type)
-    optimize_pipeline(pipe, device)
-    clip_skip = resolve_clip_skip(model_path)
-    if clip_skip > 1:
-        print(f"[OK] CLIP Skip = {clip_skip}（animefull/NovelAI 系建议 2）")
-
-    print("... 正在加载 Embedding...")
-    if sdxl:
-        print("[INFO] SDXL 跳过 SD1.5 Embedding（不兼容）")
-    else:
-        load_embedding(pipe, EMB_PATH, device)
-    load_loras(pipe, selected_loras)
+    pipe, device, vae_path, clip_skip = build_pipeline(
+        model_path,
+        controlnets=selected_controlnets,
+        vae_path=vae_path,
+        loras=selected_loras,
+        scheduler_type=scheduler_type,
+    )
 
     control_images = None
     controlnet_scales = None
@@ -3583,37 +3744,77 @@ def batch_generate_from_folder() -> None:
         )
         controlnet_scales = get_controlnet_scales(selected_controlnets)
 
-    base_seed = resolve_seed(SEED)
-    use_random_seed = SEED == -1
+    base_seed = resolve_seed(seed_value)
+    use_random_seed = seed_value == -1
 
-    # ---- 7. 批量处理 ----
+    # ---- 7. 批量处理（每张原子保存 + manifest 断点续跑）----
+    manifest_path = os.path.join(output_folder, "manifest.jsonl")
+    completed = successful_batch_keys(read_manifest(manifest_path))
     total_success = 0
     total_fail = 0
-    image_index = 0
+    total_skipped = 0
+    stem_counts: dict[str, int] = {}
+    for candidate in image_files:
+        stem = os.path.splitext(os.path.basename(candidate))[0].lower()
+        stem_counts[stem] = stem_counts.get(stem, 0) + 1
 
     _print_section(" 开始批量生成")
+    if completed:
+        print(f"[OK] 已读取断点记录，将跳过 {len(completed)} 个成功任务")
+
     for img_idx, src_path in enumerate(image_files):
-        image_index += 1
-        src_name = os.path.splitext(os.path.basename(src_path))[0]
+        source_key = os.path.normcase(os.path.abspath(src_path))
+        src_name, src_ext = os.path.splitext(os.path.basename(src_path))
+        if stem_counts[src_name.lower()] > 1:
+            src_name = f"{src_name}_{src_ext.lstrip('.').lower()}"
+
+        pending: list[tuple[int, str]] = []
+        for b_idx in range(batch_per_image):
+            out_path = os.path.join(output_folder, f"{src_name}_gen_{b_idx + 1}.png")
+            if (source_key, b_idx) in completed or os.path.isfile(out_path):
+                print(f"  [SKIP] 已完成或目标已存在: {os.path.basename(out_path)}")
+                total_skipped += 1
+                continue
+            pending.append((b_idx, out_path))
+        if not pending:
+            continue
+
         print(f"\n{'─' * 60}")
         print(f" [{img_idx + 1}/{len(image_files)}] {os.path.basename(src_path)}")
         print(f"{'─' * 60}")
 
-        # 7a. WD Tagger 分析标签
-        print(f"  [INFO] 正在分析标签...")
-        tag_string = tag_image_quiet(src_path, model_name=tagger_model,
-                                     threshold=tag_threshold, character_threshold=char_threshold)
-        if not tag_string:
-            print(f"  [WARN] 标签分析失败，跳过此图")
-            total_fail += batch_per_image
+        try:
+            print("  [INFO] 正在分析标签...")
+            tag_string = tag_image_quiet(
+                src_path,
+                model_name=tagger_model,
+                threshold=tag_threshold,
+                character_threshold=char_threshold,
+            )
+            if not tag_string:
+                raise RuntimeError("WD Tagger 未返回标签")
+            print(f"  [NOTE] 标签: {tag_string[:100]}{'...' if len(tag_string) > 100 else ''}")
+        except Exception as e:
+            print(f"  [WARN] 标签分析失败，跳过此图: {e}")
+            for b_idx, out_path in pending:
+                append_manifest(
+                    manifest_path,
+                    {
+                        "timestamp": datetime.now().isoformat(timespec="seconds"),
+                        "source_path": os.path.abspath(src_path),
+                        "batch_index": b_idx,
+                        "status": "failed",
+                        "stage": "tagger",
+                        "output_path": os.path.abspath(out_path),
+                        "error": f"{type(e).__name__}: {e}",
+                    },
+                )
+                total_fail += 1
             continue
-        print(f"  [NOTE] 标签: {tag_string[:100]}{'...' if len(tag_string) > 100 else ''}")
 
-        # 7b. 生成图片
-        for b_idx in range(batch_per_image):
-            seed = next_batch_seed(base_seed, image_index * 1000 + b_idx, use_random_seed)
+        for b_idx, out_path in pending:
+            seed = next_batch_seed(base_seed, (img_idx + 1) * 1000 + b_idx, use_random_seed)
             print(f"   生成第 {b_idx + 1}/{batch_per_image} 张 (种子: {seed})...")
-
             try:
                 result_img = generate_image(
                     pipe,
@@ -3628,8 +3829,6 @@ def batch_generate_from_folder() -> None:
                     prompt=tag_string,
                     clip_skip=clip_skip,
                 )
-
-                # ADetailer 修复
                 result_img = apply_adetailer(
                     pipe,
                     result_img,
@@ -3640,15 +3839,9 @@ def batch_generate_from_folder() -> None:
                     clip_skip=clip_skip,
                 )
 
-                # 7c. 保存
-                out_name = f"{src_name}_gen_{b_idx + 1}.png"
-                out_path = os.path.join(output_folder, out_name)
-                result_img.save(out_path)
+                atomic_save_image(result_img, out_path)
                 file_size_mb = os.path.getsize(out_path) / (1024 * 1024)
-                print(f"  [OK] 已保存: {out_name} ({file_size_mb:.2f} MB)")
-
-                # 保存生成参数
-                # 保存生成参数 + 与成图对应的控制预览
+                print(f"  [OK] 已保存: {os.path.basename(out_path)} ({file_size_mb:.2f} MB)")
                 preview_paths = _save_control_previews_for_output(
                     out_path, control_images, selected_controlnets
                 )
@@ -3665,21 +3858,53 @@ def batch_generate_from_folder() -> None:
                     control_image_path=control_image_path,
                     control_preview_paths=preview_paths,
                     vae_path=vae_path,
+                    clip_skip=clip_skip,
+                    width=gen_width,
+                    height=gen_height,
+                    upscale_size=upscale_size,
+                    output_width=result_img.size[0],
+                    output_height=result_img.size[1],
+                    source_image=src_path,
                 )
-
+                append_manifest(
+                    manifest_path,
+                    {
+                        "timestamp": datetime.now().isoformat(timespec="seconds"),
+                        "source_path": os.path.abspath(src_path),
+                        "batch_index": b_idx,
+                        "status": "success",
+                        "seed": seed,
+                        "output_path": os.path.abspath(out_path),
+                    },
+                )
                 total_success += 1
             except Exception as e:
                 print(f"  [ERR] 生成失败: {e}")
+                append_manifest(
+                    manifest_path,
+                    {
+                        "timestamp": datetime.now().isoformat(timespec="seconds"),
+                        "source_path": os.path.abspath(src_path),
+                        "batch_index": b_idx,
+                        "status": "failed",
+                        "stage": "generate",
+                        "seed": seed,
+                        "output_path": os.path.abspath(out_path),
+                        "error": f"{type(e).__name__}: {e}",
+                    },
+                )
                 total_fail += 1
-
-            if device == "cuda":
-                torch.cuda.empty_cache()
+            finally:
+                if device == "cuda":
+                    torch.cuda.empty_cache()
 
     # ---- 8. 汇总 ----
     _print_section(" 批量生成完成")
-    print(f"  [OK] 成功: {total_success} 张")
+    print(f"  [OK] 本次成功: {total_success} 张")
+    print(f"  [SKIP] 已跳过: {total_skipped} 张")
     print(f"  [ERR] 失败: {total_fail} 张")
-    print(f"   输出目录: {output_folder}")
+    print(f"  断点记录: {manifest_path}")
+    print(f"  输出目录: {output_folder}")
 
 
 # ============================================================
@@ -3807,14 +4032,26 @@ def cloud_select_size(model: str = "") -> str:
 
 def cloud_download_image(url: str, output_path: str) -> bool:
     """下载云端返回的图片 URL 并保存到本地。"""
+    temp_path = output_path + ".tmp"
     try:
         import urllib.request
         print(f"   ... 正在下载图片...")
-        urllib.request.urlretrieve(url, output_path)
+        with urllib.request.urlopen(url, timeout=60) as response, open(temp_path, "wb") as fh:
+            content_type = response.headers.get_content_type()
+            if not content_type.startswith("image/"):
+                raise ValueError(f"响应不是图片: {content_type}")
+            while chunk := response.read(1024 * 1024):
+                fh.write(chunk)
+        os.replace(temp_path, output_path)
         file_size_mb = os.path.getsize(output_path) / (1024 * 1024)
         print(f"   [OK] 已保存: {output_path} ({file_size_mb:.2f} MB)")
         return True
     except Exception as e:
+        try:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+        except OSError:
+            pass
         print(f"   [ERR] 下载失败: {e}")
         return False
 
@@ -3850,6 +4087,7 @@ def _cloud_build_body(
     n: int,
     seed: int,
     sketch_image_url: str = "",
+    prompt_extend: bool = False,
 ) -> tuple[str, dict]:
     """按模型类型构建请求体，返回 (submit_url, body)。"""
     kind = _cloud_model_kind(model)
@@ -3884,55 +4122,11 @@ def _cloud_build_body(
         body["input"]["negative_prompt"] = negative_prompt
     if seed != -1:
         body["parameters"]["seed"] = seed
+    body["parameters"]["prompt_extend"] = bool(prompt_extend)
     return CLOUD_IMG_T2I_URL, body
 
 
-# 百炼绿网红词替换表（WD Tagger 常见标签 → 安全替代词）
-_SENSITIVE_REPLACEMENTS = {
-    # 身体部位类
-    "breasts":       "chest",
-    "breast":        "chest",
-    "cleavage":      "collar",
-    "collarbone":    "shoulder",
-    "upper body":    "portrait",
-    "midriff":       "waist",
-    "navel":         "waist",
-    "thighs":        "legs",
-    "thigh":         "leg",
-    # 表情/动作类
-    "parted lips":   "closed mouth",
-    "open mouth":    "slightly open mouth",
-    "blush":         "rosy cheeks",
-    ":o":            "surprised expression",
-    "pout":          "serious expression",
-    # 服装类
-    "see through":   "translucent fabric",
-    "wet":           "damp",
-    "lingerie":      "elegant dress",
-    "underwear":     "casual wear",
-    "bikini":        "swimwear outfit",
-    "swimsuit":      "sport outfit",
-    # 其他
-    "nude":          "minimal clothing",
-    "naked":         "minimal clothing",
-    "topless":       "shirtless",
-}
-
-
-def _sanitize_prompt(prompt: str) -> tuple[str, list[str]]:
-    """
-    净化提示词，替换可能触发百炼绿网审核的敏感词。
-    返回 (净化后的提示词, 被替换的词列表)。
-    """
-    replaced = []
-    result = prompt
-    # 按长度降序替换，避免短词先匹配导致长词匹配失败
-    for bad, good in sorted(_SENSITIVE_REPLACEMENTS.items(), key=lambda x: -len(x[0])):
-        pattern = re.compile(re.escape(bad), re.IGNORECASE)
-        if pattern.search(result):
-            replaced.append(bad)
-            result = pattern.sub(good, result)
-    return result, replaced
+# 绿网敏感词替换逻辑迁移到 aigc.prompting（顶部已 re-export 兼容旧名字）
 
 
 def cloud_generate(
@@ -3975,7 +4169,14 @@ def cloud_generate(
     kind = _cloud_model_kind(CLOUD_IMG_MODEL)
     try:
         submit_url, body = _cloud_build_body(
-            CLOUD_IMG_MODEL, prompt, negative_prompt, size, n, seed, sketch_image_url
+            CLOUD_IMG_MODEL,
+            prompt,
+            negative_prompt,
+            size,
+            n,
+            seed,
+            sketch_image_url,
+            prompt_extend,
         )
     except ValueError as e:
         print(f"   [ERR] {e}")
@@ -4342,7 +4543,8 @@ def tool_resize_image() -> None:
                 continue
             break
 
-        img = Image.open(path).convert("RGB")
+        with Image.open(path) as opened:
+            img = opened.convert("RGB").copy()
         w, h = img.size
         print(f"[OK] 当前尺寸: {w}x{h}")
         print("模式:")
@@ -4428,11 +4630,11 @@ def tool_image_info() -> None:
         if not path or not os.path.isfile(path):
             print("[ERR] 文件不存在")
             return
-        img = Image.open(path)
-        print(f"  路径: {path}")
-        print(f"  尺寸: {img.size[0]}x{img.size[1]}")
-        print(f"  模式: {img.mode}")
-        print(f"  格式: {img.format}")
+        with Image.open(path) as img:
+            print(f"  路径: {path}")
+            print(f"  尺寸: {img.size[0]}x{img.size[1]}")
+            print(f"  模式: {img.mode}")
+            print(f"  格式: {img.format}")
         print(f"  大小: {os.path.getsize(path) / 1024:.1f} KB")
     except NavAction:
         print("[OK] 已取消")
@@ -4483,8 +4685,47 @@ def _print_main_menu() -> None:
     print(f"  导航: 多步流程中  {_NAV_HINT}")
 
 
-def main() -> None:
-    """统一入口 - 选择功能模式"""
+def main(argv: list[str] | None = None) -> None:
+    """统一入口：无参数进入菜单；子命令走非交互/半交互流程。"""
+    from aigc.cli_args import build_arg_parser
+    from aigc.local_runner import apply_cli_overrides, run_local_from_config
+
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    if not args.command or args.menu:
+        _interactive_main_menu()
+        return
+
+    if args.command == "local-generate":
+        cfg = GenerationConfig.from_json(args.config)
+        cfg = apply_cli_overrides(cfg, args)
+        run_local_from_config(cfg, runner=aigc_generate_from_config)
+        return
+    if args.command == "batch-folder":
+        batch_generate_from_folder()
+        return
+    if args.command == "tag":
+        if args.image:
+            if not check_onnx_runtime():
+                return
+            models = get_installed_models()
+            if not models:
+                print("[ERR] 未找到 WD Tagger 模型")
+                return
+            result = tag_image(args.image, model_name=models[0])
+            if result:
+                print(result.get("tag_string", ""))
+            return
+        tagger_main()
+        return
+    if args.command == "cloud-generate":
+        cloud_aigc_generate(prompt=args.prompt)
+        return
+    parser.error(f"未知命令: {args.command}")
+
+
+def _interactive_main_menu() -> None:
+    """交互主菜单循环。"""
     _print_main_menu()
 
     while True:
@@ -4498,8 +4739,8 @@ def main() -> None:
             tag_string = tagger_main()
             if tag_string:
                 print("\n===== 第二步：使用标签生成图片 =====")
-                use_tags = input(f"\n是否使用分析的标签作为提示词？(y/n, 默认y): ").strip().lower()
-                if use_tags != 'n':
+                use_tags = input("\n是否使用分析的标签作为提示词？(y/n, 默认y): ").strip().lower()
+                if use_tags != "n":
                     aigc_generate(prompt=tag_string)
                 else:
                     aigc_generate()
@@ -4519,7 +4760,6 @@ def main() -> None:
             print("[ERR] 错误: 请输入 0-6 之间的数字")
             continue
 
-        # 每次功能执行完毕后重新显示菜单
         _print_main_menu()
 
 

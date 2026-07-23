@@ -71,7 +71,7 @@ pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
 pip install -r requirements-aigc.txt
 ```
 
-> GPU 推荐 CUDA 版 PyTorch。SD 主模型与 LoRA 权重需自行放置到 ComfyUI 目录或修改 `AIGC_Unified.py` 中的路径配置。
+> GPU 推荐 CUDA 版 PyTorch。SD 主模型与 LoRA 权重可通过 `aigc.local.json` / 环境变量配置，不必改代码。
 
 云端生图可选，配置密钥：
 
@@ -80,13 +80,17 @@ copy .env.example .env
 # 编辑 .env，填入 DASHSCOPE_API_KEY
 ```
 
+本地路径（可选）：在项目根创建 `aigc.local.json`（已被 gitignore），或设置环境变量如 `AIGC_OUTPUT_DIR`、`AIGC_COMFYUI_ROOT`。
+
 运行：
 
 ```bash
 python AIGC_Unified.py
 ```
 
-菜单：`[1]` 本地 SD 生图 · `[2]` WD 1.4 打标 · `[3]` 打标 + 生图 · `[4]` 文件夹批量生成 · `[5]` 百炼云端生图
+菜单：`[1]` 本地 SD 生图 · `[2]` WD 1.4 打标 · `[3]` 打标 + 生图 · `[4]` 文件夹批量生成 · `[5]` 百炼云端生图 · `[6]` 快捷工具
+
+批量文件夹模式支持 `manifest.jsonl` 断点续跑：已成功的输出会自动跳过。也可用 `python AIGC_Unified.py -h` 查看 CLI 子命令。
 
 ## 辅助检测模型（`models/`）
 
@@ -103,8 +107,9 @@ python AIGC_Unified.py
 ## 项目结构
 
 ```
-├── AIGC_Unified.py           # AIGC 主程序（SD / LoRA / ControlNet / Tagger）
-├── config.py                 # 配置（云端生图密钥，从 .env 读取）
+├── AIGC_Unified.py           # 主入口（菜单 + CLI）
+├── aigc/                     # 主脚本依赖的核心模块（须一并保留）
+├── config.py                 # 云端生图密钥（从 .env 读取）
 ├── import_to_unreal.py       # AIGC 图导入虚幻
 ├── unity_tools/              # Unity Editor 工具
 ├── requirements-aigc.txt     # AIGC 推理依赖
@@ -122,8 +127,8 @@ python AIGC_Unified.py
 
 ## 注意事项
 
-- **不要**将 `.env`、`.safetensors`、大模型权重提交到 Git
-- 本地模型路径在 `AIGC_Unified.py` 顶部配置，按你的 ComfyUI 安装路径修改
+- **不要**将 `.env`、`aigc.local.json`、`.safetensors`、大模型权重提交到 Git
+- 本机路径优先写在 `aigc.local.json` 或环境变量（`AIGC_OUTPUT_DIR` 等）
 - LoRA 权重文件体积大且可能涉及版权，仅展示生成效果图
 
 ## License
