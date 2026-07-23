@@ -11,5 +11,6 @@ safetensors>=0.4.0
 controlnet_aux>=0.0.7
 onnxruntime-gpu>=1.17.0
 mediapipe>=0.10.0
+ultralytics>=8.0.0
 pillow>=10.0.0
 numpy>=1.24.0

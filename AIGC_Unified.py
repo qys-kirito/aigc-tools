@@ -57,13 +57,26 @@ class _TritonWarningSuppressor:
 
 _sys.stderr = _SuppressibleStderr(_sys.stderr)
 
+# 须在首次导入 torch / tensorflow / huggingface_hub 之前设置
+_os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+_os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")  # 压制 TF INFO/WARNING（含 oneDNN 提示）
+_os.environ.setdefault("TF_ENABLE_ONEDNN_OPTS", "0")
+_os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")  # Windows 无 symlink 权限时的提示
+
 # 在导入 diffusers（会触发 xformers）时屏蔽 stderr
 with _TritonWarningSuppressor():
     import warnings
     warnings.filterwarnings("ignore", message=".*Triton.*")
     warnings.filterwarnings("ignore", message=".*triton.*")
-    
+    warnings.filterwarnings(
+        "ignore",
+        message=".*cache-system uses symlinks.*",
+        category=UserWarning,
+        module=r"huggingface_hub(\..*)?",
+    )
+
     import csv
+    import gc
     import os
     import re
     import sys
@@ -74,6 +87,7 @@ with _TritonWarningSuppressor():
     import numpy as np
     import torch
     from diffusers import (
+        AutoencoderKL,
         ControlNetModel,
         DDPMScheduler,
         DPMSolverMultistepScheduler,
@@ -82,11 +96,83 @@ with _TritonWarningSuppressor():
         LMSDiscreteScheduler,
         PNDMScheduler,
         StableDiffusionControlNetPipeline,
+        StableDiffusionImg2ImgPipeline,
         StableDiffusionPipeline,
+        StableDiffusionXLImg2ImgPipeline,
+        StableDiffusionXLPipeline,
         UniPCMultistepScheduler,
     )
-    from PIL import Image, ImageFilter
+    from PIL import Image, ImageDraw, ImageFilter
     from safetensors.torch import load_file
+
+
+def _patch_hf_hub_windows_symlink_race() -> None:
+    """修复 Windows 无 symlink 权限时，HF 并发下载竞态导致 WinError 1314 崩溃。
+
+    huggingface_hub 会按目录缓存「是否支持 symlink」，默认先写成 True 再探测；
+    并发线程若在探测完成前读到 True，会调用 os.symlink 并抛 OSError(1314)，
+    而该错误未被当作 PermissionError 回退到复制。
+    """
+    try:
+        from huggingface_hub import constants as _hf_constants
+        from huggingface_hub import file_download as _hf_fd
+    except Exception:
+        return
+
+    if getattr(_hf_fd, "_aigc_win_symlink_patched", False):
+        return
+
+    # 在 hub 根目录做一次探测；若本机不支持，后续任意子目录直接返回 False，避免竞态
+    hub_roots = []
+    if _os.environ.get("HF_HUB_CACHE"):
+        hub_roots.append(_os.environ["HF_HUB_CACHE"])
+    if _os.environ.get("HF_HOME"):
+        hub_roots.append(_os.path.join(_os.environ["HF_HOME"], "hub"))
+    hub_roots.append(_hf_constants.HF_HUB_CACHE)
+
+    symlink_ok = True
+    for root in hub_roots:
+        try:
+            if not _hf_fd.are_symlinks_supported(root):
+                symlink_ok = False
+                break
+        except Exception:
+            symlink_ok = False
+            break
+
+    if not symlink_ok:
+        # 本机已确认不支持：任意 cache 子目录直接 False，避免并发探测竞态
+        _hf_fd.are_symlinks_supported = lambda cache_dir=None: False
+
+    _orig_create_symlink = _hf_fd._create_symlink
+
+    def _create_symlink_safe(src: str, dst: str, new_blob: bool = False) -> None:
+        try:
+            return _orig_create_symlink(src, dst, new_blob=new_blob)
+        except OSError as e:
+            # WinError 1314：客户端没有所需的特权（创建符号链接）
+            if getattr(e, "winerror", None) != 1314:
+                raise
+            import shutil
+
+            abs_src = _os.path.abspath(_os.path.expanduser(src))
+            abs_dst = _os.path.abspath(_os.path.expanduser(dst))
+            _os.makedirs(_os.path.dirname(abs_dst), exist_ok=True)
+            try:
+                if _os.path.lexists(abs_dst):
+                    _os.remove(abs_dst)
+            except OSError:
+                pass
+            if new_blob:
+                shutil.move(abs_src, abs_dst)
+            else:
+                shutil.copyfile(abs_src, abs_dst)
+
+    _hf_fd._create_symlink = _create_symlink_safe
+    _hf_fd._aigc_win_symlink_patched = True
+
+
+_patch_hf_hub_windows_symlink_race()
 
 from config import CLOUD_IMG_API_KEY as _CONFIG_CLOUD_IMG_KEY, CLOUD_IMG_MODEL as _CONFIG_CLOUD_IMG_MODEL
 
@@ -100,6 +186,12 @@ SD_MODEL_LIST = [
     r"F:\software\ComfyUI-aki\ComfyUI-aki-v3\ComfyUI\models\checkpoints\anything-v5.safetensors",
     r"F:\software\ComfyUI-aki\ComfyUI-aki-v3\ComfyUI\models\checkpoints\flat2DAnimerge_v3.0.safetensors",
     r"F:\software\ComfyUI-aki\ComfyUI-aki-v3\ComfyUI\models\checkpoints\oukaStar_v1.0.safetensors",
+    # 精简版（去 EMA + 修正 CLIP 键）；原始 animefull-latest.ckpt 仍保留在同目录
+    r"F:\software\ComfyUI-aki\ComfyUI-aki-v3\ComfyUI\models\checkpoints\animefull-latest.diffusers.safetensors",
+    r"F:\software\ComfyUI-aki\ComfyUI-aki-v3\ComfyUI\models\checkpoints\counterfeitV30_v30.safetensors",
+    # SDXL（同目录；建议 ≥8GB 显存；6GB 请用 SD1.5）
+    r"F:\software\ComfyUI-aki\ComfyUI-aki-v3\ComfyUI\models\checkpoints\kohakuXL_alpha7.safetensors",
+    r"F:\software\ComfyUI-aki\ComfyUI-aki-v3\ComfyUI\models\checkpoints\sd_xl_base_1.0.safetensors",
 ]
 
 LORA_LIST = [
@@ -113,11 +205,11 @@ LORA_LIST = [
 CN_BASE = r"F:\software\ComfyUI-aki\ComfyUI-aki-v3\ComfyUI\models\controlnet"
 CONTROLNET_LIST = [
     {"name": "Canny 线稿",    "path": f"{CN_BASE}\\control_v11p_sd15_canny_fp16.safetensors",         "config": "lllyasviel/sd-controlnet-canny",       "preprocess": "canny",         "scale": 0.7},
-    {"name": "OpenPose 姿态",  "path": f"{CN_BASE}\\control_v11p_sd15_openpose_fp16.safetensors",      "config": "lllyasviel/sd-controlnet-openpose",    "preprocess": "openpose",      "scale": 0.5},
+    {"name": "OpenPose 姿态",  "path": f"{CN_BASE}\\control_v11p_sd15_openpose_fp16.safetensors",      "config": "lllyasviel/sd-controlnet-openpose",    "preprocess": "openpose",      "scale": 0.75},
     {"name": "Depth 深度",     "path": f"{CN_BASE}\\control_v11f1p_sd15_depth_fp16.safetensors",       "config": "lllyasviel/sd-controlnet-depth",       "preprocess": "depth",         "scale": 0.2},
     {"name": "NormalBae 法线","path": f"{CN_BASE}\\control_v11p_sd15_normalbae_fp16.safetensors",      "config": "lllyasviel/sd-controlnet-normalbae",   "preprocess": "normalbae",     "scale": 0.6},
     {"name": "Lineart 线稿",   "path": f"{CN_BASE}\\control_v11p_sd15_lineart_fp16.safetensors",       "config": "lllyasviel/control_v11p_sd15_lineart",     "preprocess": "lineart",       "scale": 0.3},
-    {"name": "Lineart Anime",  "path": f"{CN_BASE}\\control_v11p_sd15s2_lineart_anime_fp16.safetensors","config": "lllyasviel/control_v11p_sd15s2_lineart_anime","preprocess": "lineart_anime", "scale": 0.7},
+    {"name": "Lineart Anime",  "path": f"{CN_BASE}\\control_v11p_sd15s2_lineart_anime_fp16.safetensors","config": "lllyasviel/control_v11p_sd15s2_lineart_anime","preprocess": "lineart_anime", "scale": 0.55},
     {"name": "Scribble 涂鸦",  "path": f"{CN_BASE}\\control_v11p_sd15_scribble_fp16.safetensors",      "config": "lllyasviel/control_v11p_sd15_scribble",    "preprocess": "scribble",      "scale": 0.6},
     {"name": "SoftEdge 柔边",  "path": f"{CN_BASE}\\control_v11p_sd15_softedge_fp16.safetensors",      "config": "lllyasviel/control_v11p_sd15_softedge",    "preprocess": "softedge",      "scale": 0.6},
     {"name": "MLSD 线段",      "path": f"{CN_BASE}\\control_v11p_sd15_mlsd_fp16.safetensors",          "config": "lllyasviel/control_v11p_sd15_mlsd",        "preprocess": "mlsd",          "scale": 0.5},
@@ -128,26 +220,31 @@ CONTROLNET_LIST = [
     {"name": "IP2P 指令编辑",  "path": f"{CN_BASE}\\control_v11e_sd15_ip2p_fp16.safetensors",          "config": "lllyasviel/control_v11e_sd15_ip2p",    "preprocess": "none",          "scale": 0.6},
 ]
 
-# 控制图列表（参考图/线稿/姿态图等，按 ControlNet 类型预处理）
-CONTROL_IMAGE_LIST = [
-    r"F:\software\ComfyUI-aki\ComfyUI-aki-v3\ComfyUI\output\ayaka_out_20260607_144737_seed3208092386_batch1.png",
-]
-
 # 生成带时间戳的输出文件名,防止被覆盖
 timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 OUTPUT_NAME = rf"F:\software\ComfyUI-aki\ComfyUI-aki-v3\ComfyUI\output\img_{timestamp}.png"
 EMB_PATH = r"F:\software\ComfyUI-aki\ComfyUI-aki-v3\ComfyUI\models\embeddings"
+VAE_DIR = r"F:\software\ComfyUI-aki\ComfyUI-aki-v3\ComfyUI\models\vae"
+# 默认推荐动漫 VAE（修 oukaStar 等发灰/偏色）；交互可选关闭或换其他
+DEFAULT_VAE_NAME = "animevae.pt"
 BASE_CONFIG_REPO = "runwayml/stable-diffusion-v1-5"
+BASE_CONFIG_REPO_SDXL = "stabilityai/stable-diffusion-xl-base-1.0"
 
 # ======================
 # 采样器配置
 # ======================
 DEFAULT_SCHEDULER_TYPE = "DPMSolverMultistep"  # 默认采样器类型
 NUM_INFERENCE_STEPS = 20
-GUIDANCE_SCALE = 7.0
+GUIDANCE_SCALE = 7
 SEED = -1
 WIDTH = 768
 HEIGHT = 768
+# SDXL 默认分辨率（选中 XL 底模时自动套用；6GB 可改小到 768）
+WIDTH_SDXL = 768
+HEIGHT_SDXL = 768
+# CLIP Skip：与 WebUI / Kohya 同约定。1=最后一层；2=倒数第二层（NovelAI / animefull 训练值）
+# 0 = 按模型名自动（animefull / novelai → 2，其余 → 1）
+CLIP_SKIP = 0
 UPSCALE_SIZE = 0       # 放大目标尺寸（0 = 不放大，直接输出原始尺寸；填 1536 才启用放大）
 BATCH_COUNT = 1
 CONTROLNET_SCALE = 1.0
@@ -157,25 +254,69 @@ IMG2IMG_STRENGTH = 0.55  # 图生图重绘强度 (0.0-1.0), 1.0=完全重绘, 0.
 # 显存优化配置
 # ======================
 ENABLE_VAE_TILING = True   # VAE分块解码，降低显存（推荐开启；已自动禁用冗余的 vae_slicing）
-ENABLE_SEQUENTIAL_CPU_OFFLOAD = False  # 顺序CPU卸载，极大降低显存但速度较慢
+ENABLE_SEQUENTIAL_CPU_OFFLOAD = False  # 顺序CPU卸载（SD1.5），极大降低显存但速度较慢
+# SDXL offload："model"（推荐）| "none" | "sequential"（禁止默认开启：狂刷内存，易导致蓝屏）
+# sequential 仅在 SDXL_ALLOW_SEQUENTIAL=True 时生效；6GB 本机请改用 SD1.5
+SDXL_OFFLOAD_MODE = "model"
+ENABLE_SDXL_CPU_OFFLOAD = True  # False 时等价于 SDXL_OFFLOAD_MODE="none"
+SDXL_ALLOW_SEQUENTIAL = False   # 勿轻易打开；曾与 MEMORY_MANAGEMENT 蓝屏相关
+SDXL_MIN_VRAM_GB = 8.0          # 低于此值选 XL 时会警告并要求确认
 ENABLE_TORCH_COMPILE = False  # torch.compile UNet 加速（首次编译约 1-2 分钟，之后每步快 20-40%）
                                # [WARN] Windows 不支持 triton，必须保持 False，否则直接报错崩溃
 
 # ======================
 # ADetailer 配置(面部/手部修复)
 # ======================
-DEFAULT_ENABLE_ADETAILER = False  # 默认是否启用 ADetailer 修复
-ADETAILER_PROMPT = "masterpiece, best quality, detailed face, detailed hands"  # 修复用的提示词
-ADETAILER_NEGATIVE_PROMPT = "blurry, deformed, distorted, disfigured, bad hands, bad face"  # 负面提示词
-ADETAILER_DENOISING_STRENGTH = 0.2  # 重绘强度 (0.1-0.5),越高变化越大
-ADETAILER_INPAINT_PADDING = 32  # 检测框填充像素数
-FACE_DETECTION_CONFIDENCE = 0.2  # 面部检测置信度阈值
+# 模式: "off" | "hand" | "face" | "both"（交互选择；默认偏手部）
+DEFAULT_ADETAILER_MODE = "off"  # 公平 A/B 与避手构图时默认关；要修手再选 1
+ADETAILER_FACE_PROMPT = "detailed face, beautiful eyes"
+# 手部专用提示：不要拼主 Prompt（portrait / looking at viewer 会诱导在手部裁切里画出脸）
+ADETAILER_HAND_PROMPT = (
+    "anime style, 1girl, beautiful detailed hands, five fingers, "
+    "delicate fingers, natural hand pose, well-drawn hands, sharp focus"
+)
+ADETAILER_NEGATIVE_PROMPT = (
+    "face, head, eyes, portrait, blurry, deformed, distorted, disfigured, "
+    "bad hands, extra fingers, fewer fingers, fused fingers, mutated hands, "
+    "poorly drawn hands, missing fingers, too many fingers, "
+    "extra limbs, cloned hand, ghosting, double hands, melted fingers"
+)
+ADETAILER_FACE_DENOISING = 0.20
+ADETAILER_HAND_DENOISING = 0.35   # 糊成团需要更高；靠专用 prompt + 羽化控鬼影
+ADETAILER_STEPS = 20
+ADETAILER_CFG = 7
+ADETAILER_FACE_PADDING = 24
+ADETAILER_HAND_PADDING_RATIO = 0.20
+ADETAILER_FEATHER = 28
+ADETAILER_CROP_SCALE = 2.0
+ADETAILER_MAX_HANDS = 2           # 交叉姿势易误检第 3 框
+ADETAILER_HAND_NMS_IOU = 0.35
+FACE_DETECTION_CONFIDENCE = 0.4
+HAND_DETECTION_CONFIDENCE = 0.55  # 过滤低置信误检
+
+# MediaPipe Tasks 模型（首次缺失时会自动下载；动漫手部优先用 YOLO）
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+MEDIAPIPE_MODEL_DIR = os.path.join(_SCRIPT_DIR, "models", "mediapipe")
+MEDIAPIPE_HAND_MODEL = os.path.join(MEDIAPIPE_MODEL_DIR, "hand_landmarker.task")
+MEDIAPIPE_FACE_MODEL = os.path.join(MEDIAPIPE_MODEL_DIR, "blaze_face_short_range.tflite")
+MEDIAPIPE_HAND_MODEL_URL = (
+    "https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
+    "hand_landmarker/float16/1/hand_landmarker.task"
+)
+MEDIAPIPE_FACE_MODEL_URL = (
+    "https://storage.googleapis.com/mediapipe-models/face_detector/"
+    "blaze_face_short_range/float16/1/blaze_face_short_range.tflite"
+)
+# ADetailer 官方常用手部 YOLO（对动漫手远好于 MediaPipe）
+ADETAILER_HAND_YOLO = os.path.join(_SCRIPT_DIR, "models", "adetailer", "hand_yolov8n.pt")
+ADETAILER_HAND_YOLO_URL = "https://hf-mirror.com/Bingsu/adetailer/resolve/main/hand_yolov8n.pt"
 
 PROMPT = (
-    '1girl, Chihaya Anon, BanG Dream! style, medium pink hair, twin tails, amber eyes, gentle expression, slight awkward smile, school uniform, white shirt, gray pleated skirt, standing pose, upper body, soft studio lighting, rim light, soft shadow, clean line art, vibrant color, high saturation, anime key visual, masterpiece, best quality, ultra detailed, 8k, sharp focus, cinematic composition, depth of field, soft texture, delicate facial features'
+'kamisato ayaka, 1girl, solo, long hair, looking at viewer, blush, bangs, blue eyes, hair ornament, long sleeves, blue hair, hair ribbon, upper body, ponytail, sidelocks, blunt bangs, mole under eye, masterpiece, best quality'
 )
-NEGATIVE_PROMPT = "EasyNegative,badhandv4, blurry, ugly, deformed,EasyNegativeV2"
-
+NEGATIVE_PROMPT = (
+' EasyNegative,badhandv4, blurry, ugly, deformed,EasyNegativeV2,lowres, bad anatomy, worst quality'
+)
 SCHEDULER_MAP = {
     "DDPM": DDPMScheduler,
     "PNDM": PNDMScheduler,
@@ -212,6 +353,75 @@ def _print_section(title: str) -> None:
     print("=" * 60)
 
 
+# ------------------------------------------------------------
+# 交互导航：多步流程支持 b=上一步 / q=取消回主菜单
+# ------------------------------------------------------------
+class NavAction(Exception):
+    """用户导航：back=上一步，cancel=取消当前流程。"""
+
+    def __init__(self, action: str):
+        if action not in ("back", "cancel"):
+            raise ValueError(f"unknown nav action: {action}")
+        self.action = action
+        super().__init__(action)
+
+
+_NAV_HINT = "b=上一步  q=取消回主菜单"
+
+
+def _read_line(prompt: str, *, allow_nav: bool = True) -> str:
+    """统一读取输入；allow_nav 时识别 b/q。"""
+    raw = input(prompt).strip()
+    if not allow_nav:
+        return raw
+    low = raw.lower()
+    if low in ("q", "quit", "exit", "取消"):
+        raise NavAction("cancel")
+    if low in ("b", "back", "..", "上一步"):
+        raise NavAction("back")
+    return raw
+
+
+def run_wizard(
+    steps: list[tuple[str, Any]],
+    *,
+    title: str = "",
+) -> dict[str, Any] | None:
+    """按步骤收集配置；任一步可 b 回退、q 取消。
+
+    steps: [(步骤名, fn)]，fn(state) -> 写入 state[步骤名] 的值。
+    返回完整 state；取消则返回 None。
+    """
+    if title:
+        _print_section(title)
+        print(f"Tip: 任意步骤可输入  {_NAV_HINT}")
+    state: dict[str, Any] = {}
+    i = 0
+    total = len(steps)
+    while 0 <= i < total:
+        name, fn = steps[i]
+        print(f"\n--- 步骤 {i + 1}/{total}: {name}  [{_NAV_HINT}] ---")
+        try:
+            state[name] = fn(state)
+            i += 1
+        except NavAction as nav:
+            if nav.action == "cancel":
+                print("[OK] 已取消，返回主菜单")
+                return None
+            # back
+            if i <= 0:
+                print("[WARN] 已在第一步；再按 q 可取消回主菜单")
+            else:
+                prev = steps[i - 1][0]
+                # 清掉当前步及之后的缓存，避免旧值干扰
+                for j in range(i, total):
+                    state.pop(steps[j][0], None)
+                i -= 1
+                state.pop(steps[i][0], None)
+                print(f"... 回到上一步「{prev}」")
+    return state
+
+
 def _prompt_index(
     items: list,
     title: str,
@@ -222,7 +432,7 @@ def _prompt_index(
     hint: str = "",
     label_fn=None,
 ) -> list[int]:
-    """通用交互式索引选择。"""
+    """通用交互式索引选择（支持 b/q 导航）。"""
     _print_section(title)
     for i, item in enumerate(items):
         label = label_fn(item) if label_fn else os.path.basename(str(item))
@@ -230,6 +440,7 @@ def _prompt_index(
     print("=" * 60)
     if hint:
         print(hint)
+    print(f"Tip: {_NAV_HINT}")
 
     max_index = len(items) - 1
     while True:
@@ -241,7 +452,7 @@ def _prompt_index(
             else:
                 prompt_text = f"> 请输入编号 (0-{max_index}), 或直接按回车选择默认[0]: "
 
-            user_input = input(prompt_text).strip()
+            user_input = _read_line(prompt_text)
             if not user_input:
                 return [] if (multi or allow_empty) else [0]
 
@@ -251,6 +462,8 @@ def _prompt_index(
             print(f"[ERR] 错误: 请输入 0 到 {max_index} 之间的数字")
         except ValueError:
             print("[ERR] 错误: 请输入有效的数字" + ("，多个编号用逗号或空格分隔" if multi else ""))
+        except NavAction:
+            raise
 
 
 # ============================================================
@@ -260,9 +473,45 @@ def select_model() -> str:
     indices = _prompt_index(SD_MODEL_LIST, " 可用模型列表:")
     selected_index = indices[0]
     selected_model = SD_MODEL_LIST[selected_index]
-    print(f"\n[OK] 已选择模型 [{selected_index + 1}/{len(SD_MODEL_LIST)}]: {os.path.basename(selected_model)}")
+    tag = " [SDXL]" if is_sdxl_model(selected_model) else " [SD1.5]"
+    print(
+        f"\n[OK] 已选择模型 [{selected_index + 1}/{len(SD_MODEL_LIST)}]: "
+        f"{os.path.basename(selected_model)}{tag}"
+    )
     print("=" * 60 + "\n")
     return selected_model
+
+
+def _gpu_vram_gb() -> float | None:
+    """当前 CUDA 设备总显存（GiB）；不可用时返回 None。"""
+    try:
+        if not torch.cuda.is_available():
+            return None
+        props = torch.cuda.get_device_properties(0)
+        return float(props.total_memory) / (1024 ** 3)
+    except Exception:
+        return None
+
+
+def confirm_sdxl_usage(model_path: str) -> bool:
+    """低显存选 SDXL 时警告；用户可取消。返回 False 表示中止本次生成。"""
+    if not is_sdxl_model(model_path):
+        return True
+    vram = _gpu_vram_gb()
+    vram_txt = f"{vram:.1f}GB" if vram is not None else "未知"
+    print("=" * 60)
+    print("[WARN] 已选择 SDXL 底模")
+    print(f"  当前 GPU 显存: {vram_txt}（建议 ≥ {SDXL_MIN_VRAM_GB:.0f}GB）")
+    print("  本机若为 6GB：容易 CUDA OOM；勿开 sequential offload（曾关联蓝屏）。")
+    print("  推荐改选 SD1.5（anything-v5 / counterfeit / oukaStar 等）。")
+    print("=" * 60)
+    if vram is not None and vram < float(SDXL_MIN_VRAM_GB):
+        ans = _read_line("> 显存不足仍要继续加载 SDXL？(y/N，默认 N): ").strip().lower()
+        if ans not in ("y", "yes", "是"):
+            print("[OK] 已取消，请改选 SD1.5 底模\n")
+            return False
+        print("[WARN] 继续加载 SDXL（仅 model offload，不用 sequential）\n")
+    return True
 
 
 def select_lora() -> list[dict]:
@@ -302,7 +551,7 @@ def select_lora() -> list[dict]:
         print("   [n] 取消（不使用 LoRA）")
 
         while True:
-            choice = input("> 请确认 (y/r/n, 默认 y): ").strip().lower()
+            choice = _read_line("> 请确认 (y/r/n, 默认 y；b=上一步): ").strip().lower()
             if choice in ("", "y", "yes"):
                 print("[OK] LoRA 选择已确认\n" + "=" * 60 + "\n")
                 return selected_loras
@@ -320,9 +569,9 @@ def select_lora() -> list[dict]:
 def _prompt_lora_weight(lora_path: str, default: float = 1.0) -> float:
     """交互式询问单个 LoRA 的权重。"""
     while True:
-        user_input = input(
+        user_input = _read_line(
             f"  > {os.path.basename(lora_path)} 权重 (0.0-2.0, 默认 {default}): "
-        ).strip()
+        )
         if not user_input:
             return default
         try:
@@ -360,16 +609,32 @@ def select_controlnets() -> list[dict]:
 
 
 def select_control_image() -> str:
-    indices = _prompt_index(CONTROL_IMAGE_LIST, "Image 控制图列表:")
-    selected = CONTROL_IMAGE_LIST[indices[0]]
-    print(f"\n[OK] 已选择控制图: {os.path.basename(selected)}")
-    print("=" * 60 + "\n")
-    return selected
+    """选择控制图：仅接受图片绝对路径。"""
+    _print_section("Image 控制图:")
+    print("请粘贴控制图的绝对路径（支持拖拽/带引号）")
+    print(f"Tip: {_NAV_HINT}")
+    print("=" * 60)
+
+    while True:
+        user_input = _read_line("> 请输入图片绝对路径: ").strip('"').strip("'")
+        if not user_input:
+            print("[ERR] 错误: 路径不能为空")
+            continue
+        if not os.path.isabs(user_input):
+            print("[ERR] 错误: 请输入绝对路径（例如 D:\\images\\ref.png）")
+            continue
+        if not os.path.isfile(user_input):
+            print("[ERR] 错误: 文件不存在，请检查路径")
+            continue
+
+        print(f"\n[OK] 已选择控制图: {user_input}")
+        print("=" * 60 + "\n")
+        return user_input
 
 
 def prompt_batch_count() -> int:
     while True:
-        user_input = input(f"> 请输入批量生成数量 (默认 {BATCH_COUNT}): ").strip()
+        user_input = _read_line(f"> 请输入批量生成数量 (默认 {BATCH_COUNT}): ")
         if not user_input:
             return BATCH_COUNT
         try:
@@ -385,7 +650,7 @@ def prompt_batch_count() -> int:
 def prompt_img2img_strength() -> float:
     """交互式询问图生图重绘强度。"""
     while True:
-        user_input = input(f"> 请输入图生图重绘强度 (0.0-1.0, 默认 {IMG2IMG_STRENGTH}): ").strip()
+        user_input = _read_line(f"> 请输入图生图重绘强度 (0.0-1.0, 默认 {IMG2IMG_STRENGTH}): ")
         if not user_input:
             print(f"[OK] 使用默认重绘强度: {IMG2IMG_STRENGTH}\n")
             return IMG2IMG_STRENGTH
@@ -417,18 +682,21 @@ def select_scheduler() -> str:
             print(f"       {desc}")
     print("=" * 60)
     print(f"提示: 直接按回车使用默认采样器 [{DEFAULT_SCHEDULER_TYPE}]")
-    
+    print(f"Tip: {_NAV_HINT}")
+
     max_index = len(scheduler_names) - 1
     while True:
         try:
-            user_input = input(f"> 请输入编号 (0-{max_index}), 或直接按回车选择默认[{DEFAULT_SCHEDULER_TYPE}]: ").strip()
+            user_input = _read_line(
+                f"> 请输入编号 (0-{max_index}), 或直接按回车选择默认[{DEFAULT_SCHEDULER_TYPE}]: "
+            )
             if not user_input:
                 selected_name = DEFAULT_SCHEDULER_TYPE
                 selected_index = scheduler_names.index(DEFAULT_SCHEDULER_TYPE)
                 print(f"\n[OK] 已选择采样器 [{selected_index + 1}/{len(scheduler_names)}]: {selected_name}")
                 print("=" * 60 + "\n")
                 return selected_name
-            
+
             index = int(user_input)
             if 0 <= index <= max_index:
                 selected_name = scheduler_names[index]
@@ -439,6 +707,8 @@ def select_scheduler() -> str:
                 print(f"[ERR] 错误: 请输入 0 到 {max_index} 之间的数字")
         except ValueError:
             print("[ERR] 错误: 请输入有效的数字")
+        except NavAction:
+            raise
 
 
 def get_controlnet_scales(controlnets: list[dict]) -> list[float]:
@@ -513,16 +783,324 @@ def get_device() -> str:
     return "cpu"
 
 
+# NovelAI / animefull 等旧 ckpt：CLIP 键缺 text_model.，且含一整份 model_ema（约 +3.4GB）。
+# 直接 from_single_file 会失败或双倍吃内存；首次转为 .diffusers.safetensors 后只需加载一次。
+_CLIP_KEY_STANDARD = "cond_stage_model.transformer.text_model.embeddings.position_embedding.weight"
+_CLIP_KEY_NOVELAI = "cond_stage_model.transformer.embeddings.position_embedding.weight"
+_CLIP_PREFIX_OLD = "cond_stage_model.transformer."
+_CLIP_PREFIX_NEW = "cond_stage_model.transformer.text_model."
+_DIFFUSERS_CACHE_SUFFIX = ".diffusers.safetensors"
+_LDM_SCHEDULER_PREFIXES = (
+    "betas",
+    "alphas_cumprod",
+    "alphas_cumprod_prev",
+    "sqrt_alphas_cumprod",
+    "sqrt_one_minus_alphas_cumprod",
+    "log_one_minus_alphas_cumprod",
+    "sqrt_recip_alphas_cumprod",
+    "sqrt_recipm1_alphas_cumprod",
+    "posterior_variance",
+    "posterior_log_variance_clipped",
+    "posterior_mean_coef1",
+    "posterior_mean_coef2",
+)
+
+
+def _load_ldm_state_dict(model_path: str) -> dict:
+    from diffusers.loaders.single_file_utils import load_state_dict
+
+    checkpoint = load_state_dict(model_path)
+    while isinstance(checkpoint, dict) and "state_dict" in checkpoint:
+        checkpoint = checkpoint["state_dict"]
+    return checkpoint
+
+
+def _diffusers_cache_path(model_path: str) -> str:
+    root, _ = os.path.splitext(model_path)
+    return root + _DIFFUSERS_CACHE_SUFFIX
+
+
+def _checkpoint_keys_preview(model_path: str) -> set[str] | None:
+    lower = model_path.lower()
+    if lower.endswith(".safetensors"):
+        from safetensors import safe_open
+
+        with safe_open(model_path, framework="pt", device="cpu") as f:
+            return set(f.keys())
+    if lower.endswith((".ckpt", ".pt", ".bin")):
+        # ckpt 无法轻量列键；由调用方决定是否整包加载
+        return None
+    return set()
+
+
+def _is_novelai_clip_layout(keys) -> bool:
+    return _CLIP_KEY_NOVELAI in keys and _CLIP_KEY_STANDARD not in keys
+
+
+def _prune_checkpoint_inplace(checkpoint: dict) -> dict:
+    """原地删 EMA/调度器键并修正 CLIP 前缀，避免再复制一份 4GB+ 张量。"""
+    import gc
+
+    drop_keys = [
+        key
+        for key in checkpoint
+        if ("model_ema" in key)
+        or key.startswith(_LDM_SCHEDULER_PREFIXES)
+        or (not torch.is_tensor(checkpoint[key]))
+    ]
+    for key in drop_keys:
+        del checkpoint[key]
+    gc.collect()
+
+    clip_keys = [
+        key
+        for key in list(checkpoint.keys())
+        if key.startswith(_CLIP_PREFIX_OLD) and not key.startswith(_CLIP_PREFIX_NEW)
+    ]
+    for key in clip_keys:
+        new_key = _CLIP_PREFIX_NEW + key[len(_CLIP_PREFIX_OLD) :]
+        checkpoint[new_key] = checkpoint.pop(key)
+    return checkpoint
+
+
+def _prepare_single_file_model_path(model_path: str) -> str:
+    """
+    NovelAI 风格 ckpt：首次写成旁路 .diffusers.safetensors（约砍掉 3.4GB EMA），
+    之后直接单次加载，避免「抽 CLIP + from_single_file」双倍占内存。
+    """
+    cached = _diffusers_cache_path(model_path)
+    if os.path.isfile(cached) and os.path.getsize(cached) > 1_000_000_000:
+        size_gb = os.path.getsize(cached) / (1024**3)
+        print(f"[OK] 使用精简缓存 {os.path.basename(cached)}（{size_gb:.2f} GB，单次加载）")
+        return cached
+
+    keys = _checkpoint_keys_preview(model_path)
+    needs_convert = False
+    checkpoint = None
+    if keys is not None:
+        needs_convert = _is_novelai_clip_layout(keys)
+    elif model_path.lower().endswith((".ckpt", ".pt", ".bin")):
+        print("... 检查 checkpoint 键名（仅首次）...")
+        checkpoint = _load_ldm_state_dict(model_path)
+        needs_convert = _is_novelai_clip_layout(checkpoint)
+
+    if not needs_convert:
+        if checkpoint is not None:
+            del checkpoint
+            import gc
+
+            gc.collect()
+        return model_path
+
+    import gc
+    from safetensors.torch import save_file
+
+    print("[INFO] 首次转换 NovelAI/animefull ckpt → 精简 safetensors")
+    print("       （去掉 model_ema ≈3.4GB，修正 CLIP 的 text_model. 前缀；只需一次）")
+    if checkpoint is None:
+        checkpoint = _load_ldm_state_dict(model_path)
+    pruned = _prune_checkpoint_inplace(checkpoint)
+    checkpoint = None
+
+    tmp_path = cached + ".tmp"
+    if os.path.isfile(tmp_path):
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+    try:
+        save_file(pruned, tmp_path)
+        os.replace(tmp_path, cached)
+    except Exception:
+        if os.path.isfile(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+    finally:
+        del pruned
+        gc.collect()
+
+    size_gb = os.path.getsize(cached) / (1024**3)
+    print(f"[OK] 已写入 {cached}（{size_gb:.2f} GB）")
+    return cached
+
+
+def _build_text_encoder_from_novelai_state(checkpoint: dict, dtype: torch.dtype) -> Any:
+    """兜底：未转换时仍可从缺 text_model. 的权重组装 CLIPTextModel。"""
+    from transformers import CLIPTextConfig, CLIPTextModel
+
+    print("[INFO] 检测到 NovelAI 风格 CLIP 键（缺 text_model.），从 checkpoint 手动加载 text_encoder...")
+    state = {}
+    for key, value in checkpoint.items():
+        if key.startswith(_CLIP_PREFIX_NEW):
+            new_key = "text_model." + key[len(_CLIP_PREFIX_NEW) :]
+        elif key.startswith(_CLIP_PREFIX_OLD):
+            new_key = "text_model." + key[len(_CLIP_PREFIX_OLD) :]
+        else:
+            continue
+        if new_key.endswith("position_ids"):
+            continue
+        state[new_key] = value
+
+    config = CLIPTextConfig.from_pretrained(
+        BASE_CONFIG_REPO,
+        subfolder="text_encoder",
+        local_files_only=True,
+    )
+    text_encoder = CLIPTextModel(config)
+    missing, unexpected = text_encoder.load_state_dict(state, strict=False)
+    if missing:
+        raise RuntimeError(f"NovelAI CLIP 权重不完整，缺失键数: {len(missing)}，例: {missing[:5]}")
+    if unexpected:
+        print(f"[WARN] NovelAI CLIP 有未使用键: {len(unexpected)}")
+    text_encoder.to(dtype)
+    text_encoder.eval()
+    print("[OK] text_encoder 已从 checkpoint 加载")
+    return text_encoder
+
+
+def _resolve_text_encoder_for_single_file(model_path: str, dtype: torch.dtype) -> Any | None:
+    """已转成标准键时返回 None；未转换的 NovelAI 文件才预加载 text_encoder。"""
+    lower = model_path.lower()
+    if lower.endswith(".safetensors"):
+        from safetensors import safe_open
+
+        with safe_open(model_path, framework="pt", device="cpu") as f:
+            keys = set(f.keys())
+        if _CLIP_KEY_STANDARD in keys or _CLIP_KEY_NOVELAI not in keys:
+            return None
+        return _build_text_encoder_from_novelai_state(_load_ldm_state_dict(model_path), dtype)
+
+    if lower.endswith((".ckpt", ".pt", ".bin")):
+        checkpoint = _load_ldm_state_dict(model_path)
+        if _CLIP_KEY_STANDARD in checkpoint or _CLIP_KEY_NOVELAI not in checkpoint:
+            del checkpoint
+            import gc
+
+            gc.collect()
+            return None
+        text_encoder = _build_text_encoder_from_novelai_state(checkpoint, dtype)
+        del checkpoint
+        import gc
+
+        gc.collect()
+        return text_encoder
+
+    return None
+
+
+def is_sdxl_model(model_path: str) -> bool:
+    """按文件名 / safetensors 键判断是否为 SDXL 单文件底模。"""
+    name = os.path.basename(model_path).lower()
+    name_hints = (
+        "sdxl",
+        "sd_xl",
+        "kohakuxl",
+        "kohaku_xl",
+        "illustrious",
+        "pony",
+        "animagine",
+        "noobai",
+        "juggernautxl",
+        "xl_base",
+        "xl-base",
+    )
+    if any(h in name for h in name_hints):
+        return True
+    if "xl" in name and not any(x in name for x in ("sd15", "sd1.5", "v1-5", "v15")):
+        if re.search(r"(^|[^a-z0-9])xl([^a-z0-9]|$)", name) or "xl_" in name or "_xl" in name:
+            return True
+    if not model_path.lower().endswith(".safetensors"):
+        return False
+    try:
+        from safetensors import safe_open
+
+        with safe_open(model_path, framework="pt", device="cpu") as f:
+            for key in f.keys():
+                if key.startswith("conditioner.embedders"):
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def is_sdxl_pipeline(pipe: Any) -> bool:
+    return pipe.__class__.__name__.startswith("StableDiffusionXL")
+
+
+def _resolve_sdxl_offload_mode() -> str:
+    """返回 sequential / model / none。默认不用 sequential（防内存狂刷/蓝屏）。"""
+    if not ENABLE_SDXL_CPU_OFFLOAD:
+        return "none"
+    mode = str(SDXL_OFFLOAD_MODE or "model").strip().lower()
+    if mode in ("sequential", "seq", "layer"):
+        if not SDXL_ALLOW_SEQUENTIAL:
+            print(
+                "[WARN] 已忽略 SDXL_OFFLOAD_MODE=sequential"
+                "（SDXL_ALLOW_SEQUENTIAL=False，避免内存暴涨/蓝屏）→ 改用 model"
+            )
+            return "model"
+        return "sequential"
+    if mode in ("model", "cpu_offload", "offload"):
+        return "model"
+    return "none"
+
+
+def _move_pipe_to_device(pipe: Any, device: str, *, is_sdxl: bool = False) -> Any:
+    """SD1.5 默认整模进 GPU；SDXL 默认 model offload（不用 sequential）。"""
+    if device != "cuda":
+        return pipe.to(device)
+    if not is_sdxl:
+        return pipe.to(device)
+
+    mode = _resolve_sdxl_offload_mode()
+    if mode == "sequential":
+        try:
+            pipe.enable_sequential_cpu_offload()
+            print(
+                "[OK] SDXL: enable_sequential_cpu_offload"
+                "（显式允许；极慢且吃系统内存，有蓝屏风险）"
+            )
+            return pipe
+        except Exception as e:
+            print(f"[WARN] sequential_cpu_offload 失败，尝试 model_cpu_offload: {e}")
+            mode = "model"
+    if mode == "model":
+        try:
+            pipe.enable_model_cpu_offload()
+            print("[OK] SDXL: enable_model_cpu_offload（约需 8GB+；6GB 可能 OOM）")
+            return pipe
+        except Exception as e:
+            print(f"[WARN] model_cpu_offload 失败，改为整模进 GPU: {e}")
+    return pipe.to(device)
+
+
 def load_pipeline(model_path: str, device: str, controlnets: list[dict] | None = None) -> Any:
     print("... 正在加载模型...")
+    sdxl = is_sdxl_model(model_path)
+    if sdxl:
+        print("[OK] 检测到 SDXL 底模，使用 StableDiffusionXLPipeline")
+        if controlnets:
+            print("[WARN] 已选 ControlNet 为 SD1.5 权重，无法与 SDXL 联用，本次将忽略 ControlNet")
+            controlnets = None
+    else:
+        model_path = _prepare_single_file_model_path(model_path)
+
     dtype = torch.float16 if device == "cuda" else torch.float32
+    use_safetensors = model_path.lower().endswith(".safetensors")
     common_kwargs = {
         "torch_dtype": dtype,
-        "safety_checker": None,
-        "use_safetensors": True,
-        "config": BASE_CONFIG_REPO,
-        "local_files_only": False,  # 允许从网络下载缺失的配置文件
+        "use_safetensors": use_safetensors,
+        "config": BASE_CONFIG_REPO_SDXL if sdxl else BASE_CONFIG_REPO,
+        "local_files_only": False,
     }
+    if not sdxl:
+        common_kwargs["safety_checker"] = None
+        text_encoder = _resolve_text_encoder_for_single_file(model_path, dtype)
+        if text_encoder is not None:
+            common_kwargs["text_encoder"] = text_encoder
 
     if controlnets:
         print(f"... 正在加载 {len(controlnets)} 个 ControlNet...")
@@ -532,7 +1110,7 @@ def load_pipeline(model_path: str, device: str, controlnets: list[dict] | None =
                 controlnet["path"],
                 torch_dtype=dtype,
                 config=controlnet["config"],
-                local_files_only=False,  # 允许从网络下载缺失的配置文件
+                local_files_only=False,
             )
             cn_models.append(cn_model)
             print(f"[OK] ControlNet [{i}/{len(controlnets)}] 已加载: {controlnet['name']}")
@@ -542,10 +1120,193 @@ def load_pipeline(model_path: str, device: str, controlnets: list[dict] | None =
             model_path,
             controlnet=controlnet_arg,
             **common_kwargs,
-        ).to(device)
-        return pipe
+        )
+        return _move_pipe_to_device(pipe, device, is_sdxl=False)
 
-    return StableDiffusionPipeline.from_single_file(model_path, **common_kwargs).to(device)
+    if sdxl:
+        pipe = StableDiffusionXLPipeline.from_single_file(model_path, **common_kwargs)
+        return _move_pipe_to_device(pipe, device, is_sdxl=True)
+
+    pipe = StableDiffusionPipeline.from_single_file(model_path, **common_kwargs)
+    return _move_pipe_to_device(pipe, device, is_sdxl=False)
+
+
+def list_vae_files() -> list[str]:
+    """扫描 VAE_DIR 下可用的 .pt / .safetensors。"""
+    if not os.path.isdir(VAE_DIR):
+        return []
+    files = []
+    for name in sorted(os.listdir(VAE_DIR)):
+        lower = name.lower()
+        if lower.startswith("put_"):
+            continue
+        if lower.endswith((".pt", ".safetensors", ".ckpt", ".bin")):
+            files.append(os.path.join(VAE_DIR, name))
+    return files
+
+
+def select_vae() -> str | None:
+    """交互选择外置 VAE；回车默认 animevae（若存在），0 = 不替换。"""
+    vae_files = list_vae_files()
+    _print_section("VAE 选择（修动漫底模偏色/发灰）")
+    print("   [0] 不替换（使用 checkpoint 内嵌 VAE）")
+    if not vae_files:
+        print(f"[WARN] 未在 {VAE_DIR} 找到 VAE 文件")
+        print("=" * 60 + "\n")
+        return None
+
+    default_idx = None
+    for i, path in enumerate(vae_files, start=1):
+        mark = ""
+        if os.path.basename(path).lower() == DEFAULT_VAE_NAME.lower():
+            mark = "  ← 推荐（动漫）"
+            default_idx = i
+        print(f"   [{i}] {os.path.basename(path)}{mark}")
+    print("=" * 60)
+    if default_idx is None:
+        default_idx = 1
+    print(f"Tip: 直接回车选择默认 [{default_idx}]；输入 0 表示不替换；{_NAV_HINT}")
+
+    while True:
+        raw = _read_line(f"> 请选择 VAE (0-{len(vae_files)}, 默认 {default_idx}): ")
+        if not raw:
+            selected = vae_files[default_idx - 1]
+            print(f"[OK] 使用 VAE: {os.path.basename(selected)}\n")
+            return selected
+        if raw == "0":
+            print("[OK] 不替换 VAE\n")
+            return None
+        try:
+            idx = int(raw)
+            if 1 <= idx <= len(vae_files):
+                selected = vae_files[idx - 1]
+                print(f"[OK] 使用 VAE: {os.path.basename(selected)}\n")
+                return selected
+        except ValueError:
+            pass
+        print(f"[ERR] 请输入 0-{len(vae_files)} 之间的数字")
+
+
+def _stub_pytorch_lightning() -> None:
+    """旧版 animevae.pt 等 checkpoint 依赖 pytorch_lightning 才能 unpickle；用空壳代替，避免强装依赖。"""
+    import types
+
+    class _Dummy:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __setstate__(self, state):
+            pass
+
+    needed = [
+        "pytorch_lightning",
+        "pytorch_lightning.callbacks",
+        "pytorch_lightning.callbacks.model_checkpoint",
+        "pytorch_lightning.callbacks.base",
+        "pytorch_lightning.core",
+        "pytorch_lightning.core.module",
+        "pytorch_lightning.utilities",
+        "pytorch_lightning.utilities.parsing",
+    ]
+    for mod_name in needed:
+        parts = mod_name.split(".")
+        for i in range(1, len(parts) + 1):
+            name = ".".join(parts[:i])
+            if name not in sys.modules:
+                sys.modules[name] = types.ModuleType(name)
+
+    pl = sys.modules["pytorch_lightning"]
+    for attr in ("Callback", "LightningModule", "LightningDataModule", "Trainer"):
+        setattr(pl, attr, _Dummy)
+    sys.modules["pytorch_lightning.callbacks"].ModelCheckpoint = _Dummy
+    sys.modules["pytorch_lightning.callbacks"].Callback = _Dummy
+    sys.modules["pytorch_lightning.callbacks.model_checkpoint"].ModelCheckpoint = _Dummy
+
+
+def _extract_vae_state_dict(obj: Any) -> dict:
+    """从 torch.load 结果里取出 VAE state_dict。"""
+    if not isinstance(obj, dict):
+        raise ValueError(f"不支持的 VAE checkpoint 类型: {type(obj)}")
+
+    sd = obj.get("state_dict", obj)
+    if not isinstance(sd, dict):
+        raise ValueError("VAE checkpoint 中未找到 state_dict")
+
+    # 完整 SD ckpt 里 VAE 带 first_stage_model. 前缀
+    if any(k.startswith("first_stage_model.") for k in sd):
+        sd = {
+            k.replace("first_stage_model.", "", 1): v
+            for k, v in sd.items()
+            if k.startswith("first_stage_model.")
+        }
+    return sd
+
+
+def load_vae_model(vae_path: str, dtype: torch.dtype) -> Any:
+    """
+    加载外置 VAE。
+    - .safetensors：优先 from_single_file
+    - .pt/.ckpt（如 animevae.pt）：Lightning pickle + LDM→diffusers 键名转换
+    """
+    lower = vae_path.lower()
+
+    if lower.endswith(".safetensors"):
+        try:
+            return AutoencoderKL.from_single_file(vae_path, torch_dtype=dtype)
+        except Exception as e:
+            print(f"[WARN] from_single_file 失败，尝试手动转换: {e}")
+
+    # animevae.pt 等：不能直接 from_single_file
+    _stub_pytorch_lightning()
+    raw = torch.load(vae_path, map_location="cpu", weights_only=False)
+    sd = _extract_vae_state_dict(raw)
+
+    from diffusers.loaders.single_file_utils import convert_ldm_vae_checkpoint
+
+    vae = AutoencoderKL.from_config(
+        AutoencoderKL.load_config(BASE_CONFIG_REPO, subfolder="vae")
+    )
+    converted = convert_ldm_vae_checkpoint(sd, dict(vae.config))
+    missing, unexpected = vae.load_state_dict(converted, strict=False)
+    if missing:
+        print(f"[WARN] VAE 缺失权重键: {len(missing)}")
+    if unexpected:
+        print(f"[WARN] VAE 多余权重键: {len(unexpected)}")
+    return vae.to(dtype=dtype)
+
+
+def apply_vae(pipe: Any, vae_path: str | None, device: str) -> str | None:
+    """用外置 VAE 替换 pipeline 内嵌 VAE。成功返回路径，失败返回 None。"""
+    if not vae_path:
+        return None
+    if not os.path.isfile(vae_path):
+        print(f"[WARN] VAE 文件不存在，跳过: {vae_path}")
+        return None
+    if is_sdxl_pipeline(pipe):
+        print("[WARN] 当前为 SDXL 管线，跳过 SD1.5 外置 VAE（请用 checkpoint 内嵌 VAE）")
+        return None
+
+    print(f"... 正在加载外置 VAE: {os.path.basename(vae_path)}")
+    dtype = torch.float16 if device == "cuda" else torch.float32
+    try:
+        vae = load_vae_model(vae_path, dtype)
+        pipe.vae = vae.to(device=device, dtype=dtype)
+        # 动漫 VAE 在 fp16 下偶发不稳，允许 upcast 解码更稳
+        try:
+            pipe.vae.config.force_upcast = True
+        except Exception:
+            pass
+        if ENABLE_VAE_TILING:
+            try:
+                pipe.vae.enable_tiling()
+            except Exception:
+                pass
+        print(f"[OK] VAE 已替换: {os.path.basename(vae_path)}")
+        return vae_path
+    except Exception as e:
+        print(f"[ERR] VAE 加载失败，继续使用内嵌 VAE: {e}")
+        traceback.print_exc()
+        return None
 
 
 def setup_scheduler(pipe: Any, scheduler_type: str) -> None:
@@ -597,25 +1358,37 @@ def optimize_pipeline(pipe: Any, device: str) -> None:
         pipe.enable_attention_slicing()
         print("[OK] CPU 模式优化已启用")
 
-    # VAE 优化：Tiling 和 Slicing 二选一，同时开会增加调度开销
-    # - VAE Tiling：分块解码，适合高分辨率（≥768），显存优先
-    # - VAE Slicing：逐批解码，适合批量生成，这里批量=1无意义
+    # VAE 优化
+    # - Tiling：分块解码，适合高分辨率
+    # - Slicing：SDXL 低显存时与 Tiling 同开更稳
     if ENABLE_VAE_TILING:
         pipe.vae.enable_tiling()
-        #  不再同时调用 enable_slicing()：Tiling 已覆盖其功能，同时开反而更慢
         print("[OK] VAE Tiling 已启用（分块解码，适合高分辨率）")
+        if is_sdxl_pipeline(pipe):
+            pipe.vae.enable_slicing()
+            print("[OK] SDXL: 额外启用 VAE Slicing（省显存）")
     else:
-        # 不开 Tiling 时才开 Slicing（批量生成时有用）
         pipe.vae.enable_slicing()
         print("ℹ VAE Tiling 已禁用，启用 VAE Slicing")
 
-    # Sequential CPU Offload（最后开，会覆盖上面的注意力设置）
-    if ENABLE_SEQUENTIAL_CPU_OFFLOAD and device == "cuda":
+    # SDXL：即使有 xformers，也再开 max attention slicing，峰值显存更低
+    if is_sdxl_pipeline(pipe) and device == "cuda":
         try:
-            pipe.enable_sequential_cpu_offload()
-            print("[OK] Sequential CPU Offload 已启用（极大降低显存，速度较慢）")
+            pipe.enable_attention_slicing("max")
+            print("[OK] SDXL: Attention Slicing=max（优先省显存）")
         except Exception as e:
-            print(f"[WARN] Sequential CPU Offload 失败: {str(e)[:50]}")
+            print(f"[WARN] Attention Slicing 失败: {e}")
+
+    # Sequential CPU Offload（SD1.5；SDXL 已在 _move_pipe_to_device 处理）
+    if ENABLE_SEQUENTIAL_CPU_OFFLOAD and device == "cuda":
+        if is_sdxl_pipeline(pipe) and _resolve_sdxl_offload_mode() != "none":
+            print("[INFO] SDXL 已在加载时启用 offload，跳过此处 sequential 设置")
+        else:
+            try:
+                pipe.enable_sequential_cpu_offload()
+                print("[OK] Sequential CPU Offload 已启用（极大降低显存，速度较慢）")
+            except Exception as e:
+                print(f"[WARN] Sequential CPU Offload 失败: {str(e)[:50]}")
 
     # torch.compile UNet（可选，首次慢但后续每步快 20-40%）
     if ENABLE_TORCH_COMPILE and device == "cuda":
@@ -731,6 +1504,10 @@ def load_embedding(pipe: Any, embedding_folder: str, device: str) -> None:
 def load_loras(pipe: Any, loras: list[dict]) -> None:
     """加载多个 LoRA 并设置权重。
     loras: [{"path": ..., "weight": ...}, ...]
+
+    正确顺序：load → set_adapters(权重) → fuse → unload。
+    若 fuse 后不 unload，推理时会再套一层 adapter，权重近似翻倍，
+    常见症状：发灰、发白、低对比、颜色崩坏。
     """
     if not loras:
         print("[WARN] 未加载任何LoRA")
@@ -758,10 +1535,70 @@ def load_loras(pipe: Any, loras: list[dict]) -> None:
             print(f"   错误信息: {e}")
             sys.exit(1)
 
-    # 设置各 adapter 的权重并融合
+    # 设置各 adapter 的权重并融合进底模，然后卸掉 adapter，避免双重生效
     pipe.set_adapters(adapter_names, adapter_weights=adapter_scales)
-    pipe.fuse_lora()  # 必须 fuse 才能生效（项目规范）
-    print(f"[OK] 已融合 {len(adapter_names)} 个 LoRA，权重: {dict(zip(adapter_names, adapter_scales))}")
+    try:
+        pipe.fuse_lora(adapter_names=adapter_names)
+    except TypeError:
+        # 旧版 diffusers 无 adapter_names 参数
+        pipe.fuse_lora()
+    try:
+        pipe.unload_lora_weights()
+    except Exception as e:
+        print(f"[WARN] unload_lora_weights 失败（可能仍存在双重加权风险）: {e}")
+        try:
+            pipe.disable_lora()
+        except Exception:
+            pass
+    print(f"[OK] 已融合 {len(adapter_names)} 个 LoRA 并卸载 adapter，权重: {dict(zip(adapter_names, adapter_scales))}")
+
+
+def _ensure_controlnet_aux_package() -> str:
+    """注册空的 controlnet_aux 包，避免执行会因 mediapipe.solutions 崩溃的 __init__.py。"""
+    import importlib.util
+    import types
+    from pathlib import Path
+
+    spec = importlib.util.find_spec("controlnet_aux")
+    if spec is None or not spec.submodule_search_locations:
+        raise ImportError("未安装 controlnet_aux，请执行: pip install controlnet_aux")
+
+    pkg_dir = str(Path(spec.submodule_search_locations[0]))
+    existing = sys.modules.get("controlnet_aux")
+    # 完整导入失败时可能留下残缺模块，清掉后改用懒加载壳
+    if existing is not None and not getattr(existing, "__path__", None):
+        for key in list(sys.modules):
+            if key == "controlnet_aux" or key.startswith("controlnet_aux."):
+                del sys.modules[key]
+        existing = None
+
+    if existing is None:
+        pkg = types.ModuleType("controlnet_aux")
+        pkg.__file__ = str(Path(pkg_dir) / "__init__.py")
+        pkg.__path__ = [pkg_dir]  # type: ignore[attr-defined]
+        pkg.__package__ = "controlnet_aux"
+        pkg.__version__ = "lazy"
+        sys.modules["controlnet_aux"] = pkg
+    return pkg_dir
+
+
+def _import_controlnet_aux_submodule(submodule: str):
+    """按需导入 controlnet_aux 子模块（不触发 mediapipe_face）。"""
+    import importlib
+
+    _ensure_controlnet_aux_package()
+    return importlib.import_module(f"controlnet_aux.{submodule}")
+
+
+def _canny_opencv(image: Image.Image, low: int = 100, high: int = 200) -> Image.Image:
+    """不依赖 controlnet_aux / mediapipe 的 Canny。"""
+    import cv2
+
+    arr = np.asarray(image.convert("RGB"))
+    gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+    edges = cv2.Canny(gray, low, high)
+    rgb = cv2.cvtColor(edges, cv2.COLOR_GRAY2RGB)
+    return Image.fromarray(rgb)
 
 
 def preprocess_control_image(image: Image.Image, preprocess_type: str) -> Image.Image:
@@ -769,47 +1606,119 @@ def preprocess_control_image(image: Image.Image, preprocess_type: str) -> Image.
     if preprocess_type == "none":
         return image.convert("RGB")
 
+    # Canny 优先用 OpenCV，彻底避开 mediapipe 问题
+    if preprocess_type == "canny":
+        try:
+            return _canny_opencv(image)
+        except Exception as e:
+            print(f"[WARN] OpenCV Canny 失败: {e}")
+
     try:
-        from controlnet_aux import (
-            CannyDetector,
-            HEDdetector,
-            LineartAnimeDetector,
-            LineartDetector,
-            MidasDetector,
-            MLSDdetector,
-            NormalBaeDetector,
-            OpenposeDetector,
-            PidiNetDetector,
-            SamDetector,
-            ZoeDetector,
-        )
+        def _load(name: str):
+            return _import_controlnet_aux_submodule(name)
+
+        def _run_openpose() -> Image.Image:
+            # 优先用 ComfyUI 已下载的 Annotators（不是 models/controlnet 里的 safetensors）
+            op_mod = _load("open_pose")
+            OpenposeDetector = op_mod.OpenposeDetector
+            Body = op_mod.Body
+            Hand = op_mod.Hand
+            Face = op_mod.Face
+
+            annotator_dirs = [
+                r"F:\software\ComfyUI-aki\ComfyUI-aki-v3\ComfyUI\custom_nodes\comfyui_controlnet_aux\ckpts\lllyasviel\Annotators",
+            ]
+            hf_home = os.environ.get("HF_HOME") or os.path.join(os.path.expanduser("~"), ".cache", "huggingface")
+            snap_root = os.path.join(hf_home, "hub", "models--lllyasviel--Annotators", "snapshots")
+            if os.path.isdir(snap_root):
+                annotator_dirs.append(snap_root)
+
+            expanded: list[str] = []
+            for d in annotator_dirs:
+                if os.path.isfile(os.path.join(d, "body_pose_model.pth")):
+                    expanded.append(d)
+                elif os.path.isdir(d):
+                    for root, _dirs, files in os.walk(d):
+                        if "body_pose_model.pth" in files:
+                            expanded.append(root)
+                            break
+
+            for d in expanded:
+                body_path = os.path.join(d, "body_pose_model.pth")
+                hand_path = os.path.join(d, "hand_pose_model.pth")
+                face_path = os.path.join(d, "facenet.pth")
+                if not os.path.isfile(body_path):
+                    continue
+                print(f"  [NOTE] OpenPose 使用本地 Annotators: {d}")
+                body_est = Body(body_path)
+                hand_est = Hand(hand_path) if os.path.isfile(hand_path) else None
+                face_est = Face(face_path) if os.path.isfile(face_path) else None
+                detector = OpenposeDetector(body_est, hand_est, face_est)
+                return detector(
+                    image,
+                    include_body=True,
+                    include_hand=hand_est is not None,
+                    include_face=face_est is not None,
+                )
+
+            print("  [NOTE] 未找到本地 Annotators，回退 HF from_pretrained…")
+            detector = OpenposeDetector.from_pretrained("lllyasviel/Annotators")
+            return detector(
+                image,
+                include_body=True,
+                include_hand=True,
+                include_face=False,
+            )
 
         DETECTOR_MAP = {
-            "canny": lambda: CannyDetector()(image),
-            "depth": lambda: MidasDetector.from_pretrained("lllyasviel/Annotators")(image),
-            "openpose": lambda: OpenposeDetector.from_pretrained("lllyasviel/Annotators")(image),
-            "normalbae": lambda: NormalBaeDetector.from_pretrained("lllyasviel/Annotators")(image),
-            "lineart": lambda: LineartDetector.from_pretrained("lllyasviel/Annotators")(image),
-            "lineart_anime": lambda: LineartAnimeDetector.from_pretrained("lllyasviel/Annotators")(image),
-            "scribble": lambda: HEDdetector.from_pretrained("lllyasviel/Annotators")(image, scribble=True),
-            "softedge": lambda: PidiNetDetector.from_pretrained("lllyasviel/Annotators")(image),
-            "mlsd": lambda: MLSDdetector.from_pretrained("lllyasviel/Annotators")(image),
-            "seg": lambda: SamDetector.from_pretrained("ybelkada/segment-anything", subfolder="checkpoints")(image),
-            "tile": lambda: ZoeDetector.from_pretrained("lllyasviel/Annotators")(image),
+            "canny": lambda: _canny_opencv(image),
+            "depth": lambda: _load("midas").MidasDetector.from_pretrained("lllyasviel/Annotators")(image),
+            "openpose": _run_openpose,
+            "normalbae": lambda: _load("normalbae").NormalBaeDetector.from_pretrained("lllyasviel/Annotators")(image),
+            "lineart": lambda: _load("lineart").LineartDetector.from_pretrained("lllyasviel/Annotators")(image),
+            "lineart_anime": lambda: _load("lineart_anime").LineartAnimeDetector.from_pretrained("lllyasviel/Annotators")(image),
+            "scribble": lambda: _load("hed").HEDdetector.from_pretrained("lllyasviel/Annotators")(image, scribble=True),
+            "softedge": lambda: _load("pidi").PidiNetDetector.from_pretrained("lllyasviel/Annotators")(image),
+            "mlsd": lambda: _load("mlsd").MLSDdetector.from_pretrained("lllyasviel/Annotators")(image),
+            "seg": lambda: _load("segment_anything").SamDetector.from_pretrained(
+                "ybelkada/segment-anything", subfolder="checkpoints"
+            )(image),
+            "tile": lambda: _load("zoe").ZoeDetector.from_pretrained("lllyasviel/Annotators")(image),
         }
 
         detector_fn = DETECTOR_MAP.get(preprocess_type)
-        if detector_fn:
-            return detector_fn()
-        print(f"[WARN] 未知的预处理类型: {preprocess_type}，使用原图")
-    except ImportError:
-        print("[WARN] 未安装 controlnet_aux，将直接使用原图作为控制图")
+        if detector_fn is None:
+            print(f"[WARN] 未知的预处理类型: {preprocess_type}，使用原图")
+            return image.convert("RGB")
+        result = detector_fn()
+        if isinstance(result, Image.Image):
+            return result.convert("RGB")
+        return Image.fromarray(np.asarray(result)).convert("RGB")
+    except ImportError as e:
+        print(f"[WARN] controlnet_aux 子模块不可用: {e}")
         print("   安装命令: pip install controlnet_aux")
+        if preprocess_type == "canny":
+            try:
+                return _canny_opencv(image)
+            except Exception:
+                pass
     except Exception as e:
         print(f"[WARN] 控制图预处理失败 ({preprocess_type}): {e}")
+        if preprocess_type == "canny":
+            try:
+                print("  [NOTE] 回退到 OpenCV Canny")
+                return _canny_opencv(image)
+            except Exception:
+                pass
         print("   将直接使用原图作为控制图")
 
     return image.convert("RGB")
+
+
+def _control_image_looks_empty(image: Image.Image) -> bool:
+    """OpenPose 等失败时常得到近黑图。"""
+    arr = np.asarray(image.convert("RGB"), dtype=np.float32)
+    return float(arr.mean()) < 8.0 and float(arr.std()) < 8.0
 
 
 def prepare_control_images(
@@ -817,18 +1726,38 @@ def prepare_control_images(
     controlnets: list[dict],
     width: int,
     height: int,
+    *,
+    preview_dir: str | None = None,
 ) -> list[Image.Image]:
+    """预处理控制图。预览文件在 save_batch_results 里按成图文件名对应保存。"""
+    del preview_dir  # 兼容旧调用；正式预览与成图同名保存
     print(f"... 正在预处理控制图: {os.path.basename(control_image_path)}")
     source_image = Image.open(control_image_path).convert("RGB")
     control_images = []
 
+    # Prompt 与全身姿态冲突时提醒（常见：portrait/bust 压过 OpenPose）
+    prompt_l = (PROMPT or "").lower()
+    if any(cn.get("preprocess") == "openpose" for cn in controlnets):
+        conflict_tags = [t for t in ("portrait", "bust shot", "close-up", "closeup", "headshot") if t in prompt_l]
+        if conflict_tags:
+            print(
+                f"[WARN] 当前 Prompt 含 {conflict_tags}，容易压过 OpenPose 全身姿态，"
+                f"建议改成 upper body / full body / standing 等"
+            )
+
     for i, controlnet in enumerate(controlnets, start=1):
         control_image = preprocess_control_image(source_image, controlnet["preprocess"])
         control_image = control_image.resize((width, height), Image.Resampling.LANCZOS)
+        if _control_image_looks_empty(control_image):
+            print(
+                f"[WARN] ControlNet [{i}] ({controlnet['name']}) 预处理结果几乎全黑，"
+                f"姿态可能未检出 → 成图会几乎不受控制。请换更清晰全身图或改用 Lineart/Canny"
+            )
         control_images.append(control_image)
         print(
             f"[OK] ControlNet [{i}/{len(controlnets)}] 控制图就绪 "
-            f"({controlnet['name']}, {controlnet['preprocess']}) -> {width}x{height}"
+            f"({controlnet['name']}, {controlnet['preprocess']}, scale={controlnet.get('scale', CONTROLNET_SCALE)}) "
+            f"-> {width}x{height}"
         )
 
     return control_images
@@ -839,8 +1768,9 @@ def prompt_seed() -> int:
     print(f"\n 种子设置")
     print(f"   种子用于控制生成的随机性，相同种子+相同参数=相同结果")
     print(f"   范围: 0 ~ 4294967295 (2^32-1)")
+    print(f"Tip: {_NAV_HINT}")
     while True:
-        user_input = input(f"> 请输入种子 (-1 = 随机, 默认 {SEED}): ").strip()
+        user_input = _read_line(f"> 请输入种子 (-1 = 随机, 默认 {SEED}): ")
         if not user_input:
             print(f"[OK] 使用默认种子: {SEED} ({'随机' if SEED == -1 else '固定值'})\n")
             return SEED
@@ -900,7 +1830,56 @@ def build_output_paths(base_path: str, count: int) -> list[str]:
     ]
 
 
-def _encode_long_prompt(pipe: Any, prompt: str, negative_prompt: str, device: str):
+def resolve_clip_skip(model_path: str | None = None) -> int:
+    """返回 WebUI/Kohya 风格的 clip_skip（1 或 2+）。"""
+    if CLIP_SKIP and CLIP_SKIP > 0:
+        return int(CLIP_SKIP)
+    name = os.path.basename(model_path or "").lower()
+    # AnyLoRA / Anything / NAI 系动漫底模训练与推理均建议 skip 2
+    if any(
+        k in name
+        for k in (
+            "animefull",
+            "novelai",
+            "nai-anime",
+            "nai_anime",
+            "anylora",
+            "anything",
+            "counterfeit",
+        )
+    ):
+        return 2
+    return 1
+
+
+def to_diffusers_clip_skip(webui_clip_skip: int) -> int | None:
+    """
+    WebUI clip_skip=2 → 用倒数第二层；
+    diffusers 的 clip_skip=1 才对应这一层（见 encode_prompt: hidden_states[-(clip_skip+1)]）。
+    """
+    if webui_clip_skip is None or webui_clip_skip <= 1:
+        return None
+    return webui_clip_skip - 1
+
+
+def _encode_text_with_clip_skip(text_encoder: Any, input_ids: torch.Tensor, clip_skip: int) -> torch.Tensor:
+    """按 WebUI/Kohya clip_skip 取 CLIP 隐层，并对非最终层做 final LayerNorm。"""
+    df_skip = to_diffusers_clip_skip(clip_skip)
+    if df_skip is None:
+        return text_encoder(input_ids)[0]
+    outputs = text_encoder(input_ids, output_hidden_states=True)
+    embeds = outputs.hidden_states[-(df_skip + 1)]
+    embeds = text_encoder.text_model.final_layer_norm(embeds)
+    return embeds
+
+
+def _encode_long_prompt(
+    pipe: Any,
+    prompt: str,
+    negative_prompt: str,
+    device: str,
+    clip_skip: int = 1,
+):
     """
     处理超过 77 token 的长提示词（CLIP 硬限制）。
     原理：按逗号分割标签，按 75 token 分组编码，保证标签完整性。
@@ -955,7 +1934,7 @@ def _encode_long_prompt(pipe: Any, prompt: str, negative_prompt: str, device: st
             ids = ids[:max_len]
             input_ids = torch.tensor([ids], device=device)
             with torch.no_grad():
-                return text_encoder(input_ids)[0]
+                return _encode_text_with_clip_skip(text_encoder, input_ids, clip_skip)
 
         # 超过限制，按逗号分割后智能分组
         tags = split_by_commas(text)
@@ -977,7 +1956,7 @@ def _encode_long_prompt(pipe: Any, prompt: str, negative_prompt: str, device: st
             input_ids = torch.tensor([ids], device=device)
             
             with torch.no_grad():
-                emb = text_encoder(input_ids)[0]  # (1, max_len, 768)
+                emb = _encode_text_with_clip_skip(text_encoder, input_ids, clip_skip)
             chunk_embeddings.append(emb)
             
             # 调试信息：显示每个块的标签数量和 token 数
@@ -1005,14 +1984,23 @@ def generate_image(
     controlnet_scales: list[float] | None = None,
     strength: float = 1.0,
     prompt: str | None = None,
+    clip_skip: int = 1,
 ) -> Image.Image:
-    generator = torch.Generator(device=device).manual_seed(seed)
+    sdxl = is_sdxl_pipeline(pipe)
+    # offload 时 generator 放 CPU 更稳
+    gen_device = (
+        "cpu"
+        if (sdxl and device == "cuda" and _resolve_sdxl_offload_mode() != "none")
+        else device
+    )
+    generator = torch.Generator(device=gen_device).manual_seed(seed)
     actual_prompt = prompt or PROMPT
+    df_clip_skip = to_diffusers_clip_skip(clip_skip)
 
-    # 检测 prompt 是否超过 77 token，超过则走长提示词编码
+    # 检测 prompt 是否超过 77 token；SDXL 双编码器走原生路径，不做 SD1.5 分块编码
     token_count = len(pipe.tokenizer.encode(actual_prompt, add_special_tokens=False))
     neg_count = len(pipe.tokenizer.encode(NEGATIVE_PROMPT, add_special_tokens=False))
-    use_long_prompt = token_count > 75 or neg_count > 75  # 留 2 个 BOS/EOS 位
+    use_long_prompt = (not sdxl) and (token_count > 75 or neg_count > 75)
 
     pipe_kwargs = {
         "num_inference_steps": NUM_INFERENCE_STEPS,
@@ -1025,7 +2013,7 @@ def generate_image(
     if use_long_prompt:
         # 用长提示词编码，传 prompt_embeds 而非 prompt 字符串
         prompt_embeds, negative_prompt_embeds = _encode_long_prompt(
-            pipe, actual_prompt, NEGATIVE_PROMPT, device
+            pipe, actual_prompt, NEGATIVE_PROMPT, device, clip_skip=clip_skip
         )
         pipe_kwargs["prompt_embeds"] = prompt_embeds
         pipe_kwargs["negative_prompt_embeds"] = negative_prompt_embeds
@@ -1033,8 +2021,12 @@ def generate_image(
     else:
         pipe_kwargs["prompt"] = actual_prompt
         pipe_kwargs["negative_prompt"] = NEGATIVE_PROMPT
+        if df_clip_skip is not None:
+            pipe_kwargs["clip_skip"] = df_clip_skip
+        if sdxl and (token_count > 75 or neg_count > 75):
+            print(f"   [NOTE] SDXL 使用原生编码（prompt≈{token_count} tokens，过长部分可能截断）")
 
-    if control_images:
+    if control_images and not sdxl:
         if len(control_images) == 1:
             pipe_kwargs["image"] = control_images[0]
             pipe_kwargs["controlnet_conditioning_scale"] = controlnet_scales[0]
@@ -1046,15 +2038,33 @@ def generate_image(
     if strength < 1.0:
         pipe_kwargs["strength"] = strength
 
-    print(f"... 正在生成图片 ({width}x{height})...")
+    print(f"... 正在生成图片 ({width}x{height}){' [SDXL]' if sdxl else ''}...")
+    if clip_skip > 1:
+        print(f"   CLIP Skip: {clip_skip}")
     if strength < 1.0:
         print(f"   重绘强度: {strength}")
+    if sdxl and device == "cuda":
+        mode = _resolve_sdxl_offload_mode()
+        if mode == "sequential":
+            print("   [INFO] SDXL sequential offload：每步较慢属正常，请耐心等待")
+        gc.collect()
+        torch.cuda.empty_cache()
 
-    with torch.inference_mode():
-        image = pipe(**pipe_kwargs).images[0]
+    try:
+        with torch.inference_mode():
+            image = pipe(**pipe_kwargs).images[0]
+    except torch.OutOfMemoryError:
+        if device == "cuda":
+            gc.collect()
+            torch.cuda.empty_cache()
+        raise RuntimeError(
+            "CUDA OOM：当前显存跑不了 SDXL。"
+            "请改用 SD1.5 底模；勿开启 sequential offload（易导致系统内存暴涨/蓝屏）。"
+        ) from None
 
     # 清理显存
     if device == "cuda":
+        gc.collect()
         torch.cuda.empty_cache()
 
     # 放大处理（upscale_size <= 0 或等于生成尺寸时跳过，节省时间）
@@ -1081,13 +2091,14 @@ def generate_batch(
     scheduler_type: str = DEFAULT_SCHEDULER_TYPE,
     strength: float = 1.0,
     prompt: str | None = None,
+    clip_skip: int = 1,
 ) -> list[tuple[Image.Image, int]]:
     use_random_seed = base_seed == -1
     results: list[tuple[Image.Image, int]] = []
 
     print("开始批量生成图片...")
     print(f"   采样器: {scheduler_type}")
-    print(f"   步数: {NUM_INFERENCE_STEPS} | 引导系数: {GUIDANCE_SCALE}")
+    print(f"   步数: {NUM_INFERENCE_STEPS} | 引导系数: {GUIDANCE_SCALE} | CLIP Skip: {clip_skip}")
     if upscale_size and upscale_size > 0 and (width != upscale_size or height != upscale_size):
         print(f"   尺寸: {width}x{height} -> 放大至 {upscale_size}x{upscale_size}")
     else:
@@ -1118,6 +2129,7 @@ def generate_batch(
             controlnet_scales=controlnet_scales,
             strength=strength,
             prompt=prompt,
+            clip_skip=clip_skip,
         )
         results.append((image, seed))
 
@@ -1137,6 +2149,11 @@ def save_generation_info(
     controlnet_scales: list[float] | None,
     seed: int,
     scheduler_type: str,
+    controlnets: list[dict] | None = None,
+    control_image_path: str | None = None,
+    control_preview_paths: list[str] | None = None,
+    vae_path: str | None = None,
+    clip_skip: int = 1,
 ) -> None:
     """保存生成参数到与图片同名的 .txt 文件。"""
     info_path = os.path.splitext(output_path)[0] + ".txt"
@@ -1145,6 +2162,7 @@ def save_generation_info(
     lines.append(f"提示词: {prompt}")
     lines.append(f"负面词: {negative_prompt}")
     lines.append(f"模型: {os.path.basename(model_path)}")
+    lines.append(f"VAE: {os.path.basename(vae_path) if vae_path else '内嵌'}")
 
     if loras:
         lora_strs = [f"{os.path.basename(l['path'])} (权重={l['weight']})" for l in loras]
@@ -1152,18 +2170,62 @@ def save_generation_info(
     else:
         lines.append("LoRA: 无")
 
-    if controlnet_scales:
+    if controlnets:
+        cn_parts = []
+        for i, cn in enumerate(controlnets):
+            scale = cn.get("scale", CONTROLNET_SCALE)
+            if controlnet_scales and i < len(controlnet_scales):
+                scale = controlnet_scales[i]
+            cn_parts.append(
+                f"{cn.get('name', 'ControlNet')}(preprocess={cn.get('preprocess', '?')}, scale={scale})"
+            )
+        lines.append(f"ControlNet: {'; '.join(cn_parts)}")
+        if control_image_path:
+            lines.append(f"控制图: {control_image_path}")
+        if control_preview_paths:
+            lines.append(f"控制预览: {'; '.join(control_preview_paths)}")
+        if controlnet_scales:
+            lines.append(f"ControlNet 强度: {controlnet_scales}")
+    elif controlnet_scales:
+        lines.append("ControlNet: （未记录名称，仅有强度）")
         lines.append(f"ControlNet 强度: {controlnet_scales}")
     else:
-        lines.append("ControlNet 强度: 无")
+        lines.append("ControlNet: 无")
 
     lines.append(f"种子: {seed}")
     lines.append(f"采样器: {scheduler_type}")
+    lines.append(f"步数: {NUM_INFERENCE_STEPS}")
+    lines.append(f"CFG: {GUIDANCE_SCALE}")
+    lines.append(f"CLIP Skip: {clip_skip}")
+    lines.append(f"分辨率: {WIDTH}x{HEIGHT}")
 
     with open(info_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
 
     print(f"[OK] 参数已保存: {info_path}")
+
+
+def _save_control_previews_for_output(
+    output_path: str,
+    control_images: list[Image.Image] | None,
+    controlnets: list[dict] | None,
+) -> list[str]:
+    """把控制预览存成与成图对应的文件名，例如 img_xxx_1_control_openpose.png。"""
+    if not control_images or not controlnets:
+        return []
+    stem, _ext = os.path.splitext(output_path)
+    saved: list[str] = []
+    for i, (cimg, cn) in enumerate(zip(control_images, controlnets), start=1):
+        preprocess = cn.get("preprocess", f"cn{i}")
+        safe = re.sub(r"[^\w\-]+", "_", str(preprocess)).strip("_") or f"cn{i}"
+        preview_path = f"{stem}_control_{safe}.png"
+        try:
+            cimg.save(preview_path)
+            saved.append(preview_path)
+            print(f"[OK] 控制预览已对应保存: {preview_path}")
+        except Exception as e:
+            print(f"[WARN] 控制预览保存失败: {e}")
+    return saved
 
 
 def save_batch_results(
@@ -1175,6 +2237,11 @@ def save_batch_results(
     loras: list[dict] | None = None,
     controlnet_scales: list[float] | None = None,
     scheduler_type: str = DEFAULT_SCHEDULER_TYPE,
+    controlnets: list[dict] | None = None,
+    control_image_path: str | None = None,
+    control_images: list[Image.Image] | None = None,
+    vae_path: str | None = None,
+    clip_skip: int = 1,
 ) -> None:
     print("\n 正在保存批量结果...")
     output_paths = build_output_paths(OUTPUT_NAME, len(results))
@@ -1182,6 +2249,8 @@ def save_batch_results(
         image.save(output_path)
         file_size_mb = os.path.getsize(output_path) / (1024 * 1024)
         print(f"[OK] [{batch_index + 1}/{len(results)}] {output_path} ({file_size_mb:.2f} MB)")
+
+        preview_paths = _save_control_previews_for_output(output_path, control_images, controlnets)
 
         # 自动保存生成参数 .txt
         save_generation_info(
@@ -1193,38 +2262,314 @@ def save_batch_results(
             controlnet_scales=controlnet_scales,
             seed=_seed,
             scheduler_type=scheduler_type,
+            controlnets=controlnets,
+            control_image_path=control_image_path,
+            control_preview_paths=preview_paths,
+            vae_path=vae_path,
+            clip_skip=clip_skip,
         )
 
 
-def detect_faces(image: Image.Image, confidence_threshold: float = 0.5) -> list[tuple[int, int, int, int]]:
-    """检测图像中的人脸区域，返回 [(x1, y1, x2, y2), ...] 人脸边界框列表"""
+def _ensure_mediapipe_model(model_path: str, url: str) -> str | None:
+    """确保 MediaPipe 模型文件存在，缺失则下载。"""
+    if os.path.isfile(model_path) and os.path.getsize(model_path) > 0:
+        return model_path
+    os.makedirs(os.path.dirname(model_path), exist_ok=True)
+    print(f"  ... 下载 MediaPipe 模型: {os.path.basename(model_path)}")
+    try:
+        import urllib.request
+
+        # 避免坏掉的系统代理阻断 Google storage
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(url, timeout=120) as resp, open(model_path, "wb") as f:
+            f.write(resp.read())
+        print(f"  [OK] 已保存: {model_path}")
+        return model_path
+    except Exception as e:
+        print(f"  [ERR] MediaPipe 模型下载失败: {e}")
+        return None
+
+
+def _clamp_box(
+    x1: int, y1: int, x2: int, y2: int, width: int, height: int
+) -> tuple[int, int, int, int]:
+    x1, y1 = max(0, x1), max(0, y1)
+    x2, y2 = min(width, x2), min(height, y2)
+    if x2 - x1 < 8 or y2 - y1 < 8:
+        return (0, 0, 0, 0)
+    return (x1, y1, x2, y2)
+
+
+def detect_faces(
+    image: Image.Image, confidence_threshold: float = FACE_DETECTION_CONFIDENCE
+) -> list[tuple[int, int, int, int]]:
+    """MediaPipe FaceDetector：返回 [(x1, y1, x2, y2), ...]。"""
+    model_path = _ensure_mediapipe_model(MEDIAPIPE_FACE_MODEL, MEDIAPIPE_FACE_MODEL_URL)
+    if not model_path:
+        return []
     try:
         import mediapipe as mp
-        mp_face = mp.solutions.face_detection.FaceDetection(
-            model_selection=1,
-            min_detection_confidence=confidence_threshold
+        from mediapipe.tasks import python as mp_python
+        from mediapipe.tasks.python import vision
+
+        options = vision.FaceDetectorOptions(
+            base_options=mp_python.BaseOptions(model_asset_path=model_path),
+            min_detection_confidence=confidence_threshold,
         )
-        img_rgb = np.array(image.convert("RGB"))
-        results = mp_face.process(img_rgb)
+        detector = vision.FaceDetector.create_from_options(options)
+        img_rgb = np.ascontiguousarray(np.array(image.convert("RGB")))
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=img_rgb)
+        result = detector.detect(mp_image)
+        detector.close()
+
         boxes = []
-        if results.detections:
-            h, w = img_rgb.shape[:2]
-            for detection in results.detections:
-                bbox = detection.location_data.relative_bounding_box
-                x1 = int(bbox.xmin * w)
-                y1 = int(bbox.ymin * h)
-                bw = int(bbox.width * w)
-                bh = int(bbox.height * h)
-                boxes.append((x1, y1, x1 + bw, y1 + bh))
-        mp_face.close()
+        w, h = image.size
+        for detection in result.detections or []:
+            bbox = detection.bounding_box
+            box = _clamp_box(
+                int(bbox.origin_x),
+                int(bbox.origin_y),
+                int(bbox.origin_x + bbox.width),
+                int(bbox.origin_y + bbox.height),
+                w,
+                h,
+            )
+            if box != (0, 0, 0, 0):
+                boxes.append(box)
         return boxes
     except ImportError:
-        print("[WARN] 未安装 mediapipe，跳过面部检测")
-        print("   安装命令: pip install mediapipe")
+        print("[WARN] 未安装 mediapipe，跳过面部检测（pip install mediapipe）")
         return []
     except Exception as e:
         print(f"[WARN] 面部检测失败: {e}")
         return []
+
+
+def detect_hands(
+    image: Image.Image, confidence_threshold: float = HAND_DETECTION_CONFIDENCE
+) -> list[tuple[int, int, int, int]]:
+    """检测手部框：优先 YOLO（动漫友好），失败再回退 MediaPipe。"""
+    boxes = _detect_hands_yolo(image, confidence_threshold)
+    if boxes:
+        return boxes
+    print("  [NOTE] YOLO 未检出手指，尝试 MediaPipe Hands…")
+    return _detect_hands_mediapipe(image, confidence_threshold)
+
+
+def _box_iou(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
+    ax1, ay1, ax2, ay2 = a
+    bx1, by1, bx2, by2 = b
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    iw, ih = max(0, ix2 - ix1), max(0, iy2 - iy1)
+    inter = iw * ih
+    if inter <= 0:
+        return 0.0
+    area_a = max(0, ax2 - ax1) * max(0, ay2 - ay1)
+    area_b = max(0, bx2 - bx1) * max(0, by2 - by1)
+    union = area_a + area_b - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _nms_boxes(
+    scored_boxes: list[tuple[tuple[int, int, int, int], float]],
+    iou_thresh: float,
+    max_keep: int,
+) -> list[tuple[int, int, int, int]]:
+    """按置信度降序做 NMS，最多保留 max_keep 个框。"""
+    ordered = sorted(scored_boxes, key=lambda x: x[1], reverse=True)
+    kept: list[tuple[tuple[int, int, int, int], float]] = []
+    for box, score in ordered:
+        if any(_box_iou(box, k[0]) >= iou_thresh for k in kept):
+            continue
+        kept.append((box, score))
+        if len(kept) >= max_keep:
+            break
+    return [b for b, _ in kept]
+
+
+def _detect_hands_yolo(
+    image: Image.Image, confidence_threshold: float
+) -> list[tuple[int, int, int, int]]:
+    model_path = _ensure_mediapipe_model(ADETAILER_HAND_YOLO, ADETAILER_HAND_YOLO_URL)
+    if not model_path:
+        return []
+    try:
+        from ultralytics import YOLO
+
+        model = YOLO(model_path)
+        arr = np.ascontiguousarray(np.array(image.convert("RGB")))
+        results = model.predict(
+            arr,
+            conf=confidence_threshold,
+            verbose=False,
+            device="cpu",
+        )
+        scored: list[tuple[tuple[int, int, int, int], float]] = []
+        w, h = image.size
+        for r in results:
+            if r.boxes is None:
+                continue
+            confs = r.boxes.conf.cpu().tolist()
+            for box, conf in zip(r.boxes.xyxy.cpu().tolist(), confs):
+                x1, y1, x2, y2 = map(int, box)
+                pad = int(max(x2 - x1, y2 - y1) * ADETAILER_HAND_PADDING_RATIO)
+                pad = max(pad, 12)
+                clamped = _clamp_box(x1 - pad, y1 - pad, x2 + pad, y2 + pad, w, h)
+                if clamped != (0, 0, 0, 0):
+                    scored.append((clamped, float(conf)))
+                    print(f"  [det] hand conf={conf:.2f} box={clamped}")
+
+        kept = _nms_boxes(scored, ADETAILER_HAND_NMS_IOU, ADETAILER_MAX_HANDS)
+        if scored and not kept:
+            return []
+        if len(scored) > len(kept):
+            print(f"  [NOTE] 手部检测 {len(scored)} → NMS 保留 {len(kept)}")
+        return kept
+    except ImportError:
+        print("[WARN] 未安装 ultralytics，手部 YOLO 不可用（pip install ultralytics）")
+        return []
+    except Exception as e:
+        print(f"[WARN] YOLO 手部检测失败: {e}")
+        return []
+
+
+def _detect_hands_mediapipe(
+    image: Image.Image, confidence_threshold: float
+) -> list[tuple[int, int, int, int]]:
+    """MediaPipe HandLandmarker：写实手可用，动漫崩坏手经常检不出。"""
+    model_path = _ensure_mediapipe_model(MEDIAPIPE_HAND_MODEL, MEDIAPIPE_HAND_MODEL_URL)
+    if not model_path:
+        return []
+    try:
+        import mediapipe as mp
+        from mediapipe.tasks import python as mp_python
+        from mediapipe.tasks.python import vision
+
+        options = vision.HandLandmarkerOptions(
+            base_options=mp_python.BaseOptions(model_asset_path=model_path),
+            num_hands=4,
+            min_hand_detection_confidence=confidence_threshold,
+            min_hand_presence_confidence=confidence_threshold,
+            min_tracking_confidence=confidence_threshold,
+        )
+        landmarker = vision.HandLandmarker.create_from_options(options)
+        img_rgb = np.ascontiguousarray(np.array(image.convert("RGB")))
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=img_rgb)
+        result = landmarker.detect(mp_image)
+        landmarker.close()
+
+        boxes = []
+        w, h = image.size
+        for hand_landmarks in result.hand_landmarks or []:
+            xs = [lm.x * w for lm in hand_landmarks]
+            ys = [lm.y * h for lm in hand_landmarks]
+            x1, x2 = int(min(xs)), int(max(xs))
+            y1, y2 = int(min(ys)), int(max(ys))
+            pad = int(max(x2 - x1, y2 - y1) * ADETAILER_HAND_PADDING_RATIO)
+            pad = max(pad, 16)
+            box = _clamp_box(x1 - pad, y1 - pad, x2 + pad, y2 + pad, w, h)
+            if box != (0, 0, 0, 0):
+                boxes.append(box)
+        return boxes
+    except ImportError:
+        print("[WARN] 未安装 mediapipe，跳过手部检测（pip install mediapipe）")
+        return []
+    except Exception as e:
+        print(f"[WARN] 手部检测失败: {e}")
+        return []
+
+def _make_img2img_pipe(pipe: Any) -> Any:
+    """从现有 txt2img / ControlNet pipeline 构造 img2img（共享权重，不占双倍显存）。"""
+    if is_sdxl_pipeline(pipe):
+        return StableDiffusionXLImg2ImgPipeline.from_pipe(pipe)
+    return StableDiffusionImg2ImgPipeline.from_pipe(pipe)
+
+
+def _round_dim(value: int, multiple: int = 8) -> int:
+    return max(multiple, (value // multiple) * multiple)
+
+
+def _paste_with_feather(
+    base: Image.Image,
+    patch: Image.Image,
+    box: tuple[int, int, int, int],
+    feather: int = ADETAILER_FEATHER,
+) -> None:
+    """将重绘区域羽化贴回，减轻硬边。"""
+    x1, y1, x2, y2 = box
+    w, h = x2 - x1, y2 - y1
+    if patch.size != (w, h):
+        patch = patch.resize((w, h), Image.Resampling.LANCZOS)
+
+    if feather <= 0:
+        base.paste(patch, (x1, y1))
+        return
+
+    mask = Image.new("L", (w, h), 0)
+    draw = ImageDraw.Draw(mask)
+    inset = min(feather, w // 3, h // 3)
+    draw.rectangle((inset, inset, w - inset - 1, h - inset - 1), fill=255)
+    mask = mask.filter(ImageFilter.GaussianBlur(radius=max(1, feather // 2)))
+    base.paste(patch, (x1, y1), mask)
+
+
+def _adetailer_fix_boxes(
+    img2img_pipe: Any,
+    image: Image.Image,
+    boxes: list[tuple[int, int, int, int]],
+    *,
+    device: str,
+    seed: int,
+    prompt: str,
+    strength: float,
+    label: str,
+    clip_skip: int = 1,
+) -> Image.Image:
+    """对若干检测框做 crop →（可选放大）img2img → 羽化贴回。"""
+    if not boxes:
+        print(f"  [WARN] 未检测到{label}，跳过")
+        return image
+
+    print(f"  [OK] 检测到 {len(boxes)} 个{label}区域 | strength={strength} steps={ADETAILER_STEPS}")
+    result = image.copy()
+    scale = max(1.0, float(ADETAILER_CROP_SCALE))
+    df_clip_skip = to_diffusers_clip_skip(clip_skip)
+    extra_kwargs = {"clip_skip": df_clip_skip} if df_clip_skip is not None else {}
+
+    for i, (x1, y1, x2, y2) in enumerate(boxes):
+        print(f"  ... 修复第 {i + 1}/{len(boxes)} 个{label} ({x2 - x1}x{y2 - y1})...")
+        crop = image.crop((x1, y1, x2, y2)).convert("RGB")
+        cw, ch = crop.size
+        # 放大裁切区再修，再缩回（比直接修小图更稳）
+        tw = _round_dim(int(cw * scale))
+        th = _round_dim(int(ch * scale))
+        # 过小的框强制拉到至少 128，避免 VAE 糊成一团
+        tw = max(tw, 128)
+        th = max(th, 128)
+        work = crop.resize((tw, th), Image.Resampling.LANCZOS)
+
+        generator = torch.Generator(device=device).manual_seed(seed + i * 17)
+        try:
+            fixed = img2img_pipe(
+                prompt=prompt,
+                negative_prompt=ADETAILER_NEGATIVE_PROMPT,
+                image=work,
+                strength=strength,
+                num_inference_steps=ADETAILER_STEPS,
+                guidance_scale=ADETAILER_CFG,
+                generator=generator,
+                **extra_kwargs,
+            ).images[0]
+            # 缩回原框尺寸再贴
+            fixed = fixed.resize((x2 - x1, y2 - y1), Image.Resampling.LANCZOS)
+            _paste_with_feather(result, fixed, (x1, y1, x2, y2), ADETAILER_FEATHER)
+            print(f"  [OK] 第 {i + 1} 个{label}修复完成")
+        except Exception as e:
+            print(f"[ERR] 第 {i + 1} 个{label}修复失败: {e}")
+            continue
+
+    return result
 
 
 def apply_adetailer(
@@ -1232,50 +2577,80 @@ def apply_adetailer(
     image: Image.Image,
     device: str,
     seed: int,
-    enable_adetailer: bool = False,
+    adetailer_mode: str | bool = "off",
+    base_prompt: str | None = None,
+    clip_skip: int = 1,
 ) -> Image.Image:
-    """应用 ADetailer 修复面部和手部细节"""
-    if not enable_adetailer:
+    """ADetailer：手部 / 面部区域 img2img 重绘。
+
+    adetailer_mode: \"off\" | \"hand\" | \"face\" | \"both\"
+    兼容旧布尔值：True→both，False→off
+    base_prompt: 主图提示词；局部重绘会拼上手/脸专用标签，保持画风一致
+    """
+    if isinstance(adetailer_mode, bool):
+        adetailer_mode = "both" if adetailer_mode else "off"
+    mode = (adetailer_mode or "off").lower().strip()
+    if mode in ("", "0", "off", "none", "n", "no", "false"):
+        return image
+    if mode not in ("hand", "face", "both"):
+        print(f"[WARN] 未知 ADetailer 模式: {adetailer_mode}，跳过")
         return image
 
-    print("\n[INFO] 正在启动 ADetailer 修复...")
-    face_boxes = detect_faces(image, FACE_DETECTION_CONFIDENCE)
-    if not face_boxes:
-        print("  [WARN] 未检测到人脸，跳过修复")
+    main_prompt = (base_prompt or PROMPT or "").strip()
+    print(f"\n[INFO] 正在启动 ADetailer 修复（模式: {mode}，denoising手={ADETAILER_HAND_DENOISING}）...")
+    try:
+        img2img_pipe = _make_img2img_pipe(pipe)
+    except Exception as e:
+        print(f"[ERR] 无法创建 img2img pipeline: {e}")
         return image
-    print(f"  [OK] 检测到 {len(face_boxes)} 个人脸区域")
-    result_image = image.copy()
 
-    for i, (x1, y1, x2, y2) in enumerate(face_boxes):
-        print(f"  ... 修复第 {i+1}/{len(face_boxes)} 个人脸...")
-        padding = ADETAILER_INPAINT_PADDING
-        x1, y1 = max(0, x1 - padding), max(0, y1 - padding)
-        x2, y2 = min(image.width, x2 + padding), min(image.height, y2 + padding)
-        face_crop = image.crop((x1, y1, x2, y2))
-        mask = Image.new("L", face_crop.size, 255)
-        generator = torch.Generator(device=device).manual_seed(seed + i)
-        try:
-            inpainted = pipe(
-                prompt=ADETAILER_PROMPT,
-                negative_prompt=ADETAILER_NEGATIVE_PROMPT,
-                image=face_crop,
-                mask_image=mask,
-                strength=ADETAILER_DENOISING_STRENGTH,
-                num_inference_steps=NUM_INFERENCE_STEPS,
-                guidance_scale=GUIDANCE_SCALE,
-                generator=generator,
-            ).images[0]
-            result_image.paste(inpainted, (x1, y1))
-            print(f"  [OK] 第 {i+1} 个人脸修复完成")
-        except Exception as e:
-            print(f"  [ERR] 第 {i+1} 个人脸修复失败: {e}")
-            continue
+    result = image
+    if mode in ("face", "both"):
+        face_boxes = detect_faces(image, FACE_DETECTION_CONFIDENCE)
+        padded = []
+        for x1, y1, x2, y2 in face_boxes:
+            box = _clamp_box(
+                x1 - ADETAILER_FACE_PADDING,
+                y1 - ADETAILER_FACE_PADDING,
+                x2 + ADETAILER_FACE_PADDING,
+                y2 + ADETAILER_FACE_PADDING,
+                image.width,
+                image.height,
+            )
+            if box != (0, 0, 0, 0):
+                padded.append(box)
+        face_prompt = f"{main_prompt}, {ADETAILER_FACE_PROMPT}" if main_prompt else ADETAILER_FACE_PROMPT
+        result = _adetailer_fix_boxes(
+            img2img_pipe,
+            result,
+            padded,
+            device=device,
+            seed=seed,
+            prompt=face_prompt,
+            strength=ADETAILER_FACE_DENOISING,
+            label="人脸",
+            clip_skip=clip_skip,
+        )
+
+    if mode in ("hand", "both"):
+        # 在原始图上检测手；手部重绘用专用 prompt，不拼主 Prompt（避免裁切里长出脸）
+        hand_boxes = detect_hands(image, HAND_DETECTION_CONFIDENCE)
+        result = _adetailer_fix_boxes(
+            img2img_pipe,
+            result,
+            hand_boxes,
+            device=device,
+            seed=seed + 100,
+            prompt=ADETAILER_HAND_PROMPT,
+            strength=ADETAILER_HAND_DENOISING,
+            label="手部",
+            clip_skip=clip_skip,
+        )
 
     if device == "cuda":
         torch.cuda.empty_cache()
     print("[OK] ADetailer 修复完成\n")
-    return result_image
-
+    return result
 
 def prompt_upscale_size(gen_width: int, gen_height: int) -> int:
     """交互式询问是否放大及目标尺寸。
@@ -1284,8 +2659,9 @@ def prompt_upscale_size(gen_width: int, gen_height: int) -> int:
     print(f"\nTip: 当前生成尺寸: {gen_width}x{gen_height}")
     print("   放大可提升细节，但需要额外时间（LANCZOS 插值，CPU 处理）")
     print("   常用放大尺寸: 1024 / 1536 / 2048")
+    print(f"Tip: {_NAV_HINT}")
     while True:
-        user_input = input("> 请输入放大目标尺寸（0 或直接回车 = 不放大）: ").strip()
+        user_input = _read_line("> 请输入放大目标尺寸（0 或直接回车 = 不放大）: ")
         if not user_input or user_input == "0":
             print("[OK] 不放大，直接输出原始尺寸\n")
             return 0
@@ -1304,60 +2680,251 @@ def prompt_upscale_size(gen_width: int, gen_height: int) -> int:
             print("[ERR] 错误: 请输入有效的整数")
 
 
-def prompt_adetailer_config() -> bool:
-    """交互式询问是否启用 ADetailer。"""
+def prompt_adetailer_config() -> str:
+    """交互式选择 ADetailer 模式，返回 off / hand / face / both。"""
+    mode_map = {
+        "0": "off",
+        "1": "hand",
+        "2": "face",
+        "3": "both",
+        "n": "off",
+        "no": "off",
+        "off": "off",
+        "hand": "hand",
+        "h": "hand",
+        "face": "face",
+        "f": "face",
+        "both": "both",
+        "y": "hand",
+        "yes": "hand",
+    }
+    default = DEFAULT_ADETAILER_MODE if DEFAULT_ADETAILER_MODE in ("off", "hand", "face", "both") else "hand"
+    print("\nADetailer 修复选项（检测区域后局部 img2img 重绘）:")
+    print("   [0] 关闭")
+    print("   [1] 仅手部（推荐，修手崩）")
+    print("   [2] 仅面部")
+    print("   [3] 手部 + 面部")
+    print(f"Tip: {_NAV_HINT}（both 请输入 3，单独 b 表示回上一步）")
     while True:
-        default_str = "否" if not DEFAULT_ENABLE_ADETAILER else "是"
-        user_input = input(f"> 是否启用 ADetailer 面部修复? (y/n, 默认 {default_str}): ").strip().lower()
+        user_input = _read_line(f"> 请选择 (0-3, 默认 {default}): ").lower()
         if not user_input:
-            return DEFAULT_ENABLE_ADETAILER
-        if user_input in ['y', 'yes', '是']:
-            print("[OK] ADetailer 已启用\n")
-            return True
-        elif user_input in ['n', 'no', '否']:
-            print("[OK] ADetailer 已禁用\n")
-            return False
-        else:
-            print("[ERR] 错误: 请输入 y/n 或直接按回车使用默认值")
+            print(f"[OK] ADetailer 模式: {default}\n")
+            return default
+        mode = mode_map.get(user_input)
+        if mode:
+            print(f"[OK] ADetailer 模式: {mode}\n")
+            return mode
+        print("[ERR] 错误: 请输入 0/1/2/3（或 off/hand/face/both）")
+
+
+def prompt_manual_prompt(default: str | None = None) -> str:
+    """交互式填写正面提示词；回车使用默认。"""
+    base = (default if default is not None else PROMPT).strip()
+    _print_section("提示词 (Prompt)")
+    preview = base if len(base) <= 200 else base[:200] + "..."
+    print(f"默认:\n  {preview}")
+    print("=" * 60)
+    print(f"Tip: 直接回车用默认；粘贴/输入新提示词后回车确认；{_NAV_HINT}")
+    raw = _read_line("> 请输入提示词: ").strip('"').strip("'")
+    if not raw:
+        print(f"[OK] 使用默认提示词\n")
+        return base
+    print(f"[OK] 已使用自定义提示词（{len(raw)} 字符）\n")
+    return raw
+
+
+def prompt_manual_negative(default: str | None = None) -> str:
+    """交互式填写负面提示词；回车使用默认。"""
+    base = (default if default is not None else NEGATIVE_PROMPT).strip()
+    _print_section("负面提示词 (Negative)")
+    preview = base if len(base) <= 200 else base[:200] + "..."
+    print(f"默认:\n  {preview}")
+    print("=" * 60)
+    print(f"Tip: 直接回车用默认；输入新内容覆盖；{_NAV_HINT}")
+    raw = _read_line("> 请输入负面提示词: ").strip('"').strip("'")
+    if not raw:
+        print(f"[OK] 使用默认负面提示词\n")
+        return base
+    print(f"[OK] 已使用自定义负面提示词（{len(raw)} 字符）\n")
+    return raw
 
 
 # ============================================================
 #            Stable Diffusion 图片生成主流程
 # ============================================================
 def aigc_generate(prompt: str | None = None) -> None:
-    """Stable Diffusion 图片生成完整流程。可传入 prompt 覆盖默认提示词。"""
-    global PROMPT
-    if prompt:
-        PROMPT = prompt
-        print(f"\n[NOTE] 使用提示词: {prompt[:100]}{'...' if len(prompt) > 100 else ''}")
+    """Stable Diffusion 图片生成完整流程。可传入 prompt 覆盖默认提示词。
 
-    model_path = select_model()
-    selected_loras = select_lora()
-    selected_controlnets = select_controlnets()
-    control_image_path = select_control_image() if selected_controlnets else None
-    batch_count = prompt_batch_count()
-    seed_value = prompt_seed()
-    scheduler_type = select_scheduler()
-    strength = prompt_img2img_strength() if selected_controlnets else 1.0
-    upscale_size = prompt_upscale_size(WIDTH, HEIGHT)
-    enable_adetailer = prompt_adetailer_config()
+    交互支持：任一步输入 b 回上一步，q 取消回主菜单。
+    """
+    global PROMPT, NEGATIVE_PROMPT
+
+    external_prompt = prompt
+
+    def _step_prompt(state: dict) -> str:
+        if external_prompt:
+            print(f"\n[NOTE] 外部传入提示词: {external_prompt[:100]}{'...' if len(external_prompt) > 100 else ''}")
+            edit = _read_line("> 是否修改此提示词? (y/n, 默认 n): ").lower()
+            if edit in ("y", "yes", "是"):
+                return prompt_manual_prompt(default=external_prompt)
+            print("[OK] 使用外部提示词\n")
+            return external_prompt
+        return prompt_manual_prompt()
+
+    def _step_negative(state: dict) -> str:
+        return prompt_manual_negative()
+
+    def _step_model(state: dict) -> str:
+        while True:
+            model_path = select_model()
+            if confirm_sdxl_usage(model_path):
+                return model_path
+            print("[WARN] 请重新选择底模，或输入 b 回上一步 / q 取消")
+
+    def _step_lora(state: dict) -> list:
+        return select_lora()
+
+    def _step_controlnet(state: dict) -> list:
+        model_path = state["底模"]
+        if is_sdxl_model(model_path):
+            print("[OK] SDXL：跳过 SD1.5 ControlNet\n")
+            return []
+        return select_controlnets()
+
+    def _step_control_image(state: dict) -> str | None:
+        cnets = state.get("ControlNet") or []
+        if not cnets:
+            return None
+        return select_control_image()
+
+    def _step_vae(state: dict) -> str | None:
+        if is_sdxl_model(state["底模"]):
+            print("[OK] SDXL：跳过 animevae\n")
+            return None
+        return select_vae()
+
+    def _step_batch(state: dict) -> int:
+        return prompt_batch_count()
+
+    def _step_seed(state: dict) -> int:
+        return prompt_seed()
+
+    def _step_scheduler(state: dict) -> str:
+        return select_scheduler()
+
+    def _step_strength(state: dict) -> float:
+        if not (state.get("ControlNet") or []):
+            return 1.0
+        return prompt_img2img_strength()
+
+    def _step_upscale(state: dict) -> int:
+        model_path = state["底模"]
+        sdxl = is_sdxl_model(model_path)
+        gw, gh = (WIDTH_SDXL, HEIGHT_SDXL) if sdxl else (WIDTH, HEIGHT)
+        return prompt_upscale_size(gw, gh)
+
+    def _step_adetailer(state: dict) -> str:
+        return prompt_adetailer_config()
+
+    def _step_confirm(state: dict) -> bool:
+        model_path = state["底模"]
+        sdxl = is_sdxl_model(model_path)
+        cnets = state.get("ControlNet") or []
+        print("\n" + "=" * 60)
+        print(" 生成前确认")
+        print("=" * 60)
+        print(f"  底模: {os.path.basename(model_path)}{' [SDXL]' if sdxl else ' [SD1.5]'}")
+        print(f"  LoRA: {len(state.get('LoRA') or [])} 个")
+        print(f"  ControlNet: {len(cnets)} 个")
+        print(
+            f"  批量: {state.get('批量数量')}  种子: {state.get('种子')}  "
+            f"采样器: {state.get('采样器')}"
+        )
+        print(
+            f"  放大: {state.get('放大') or '否'}  ADetailer: {state.get('ADetailer')}"
+        )
+        print("=" * 60)
+        while True:
+            confirm = _read_line("> 开始生成？(Y/n，b=回上一步改参): ").lower()
+            if confirm in ("", "y", "yes", "是"):
+                return True
+            if confirm in ("n", "no", "否"):
+                raise NavAction("cancel")
+            print("[ERR] 请输入 Y 开始，n 取消，或 b 回上一步")
+
+    cfg = run_wizard(
+        [
+            ("提示词", _step_prompt),
+            ("负面提示词", _step_negative),
+            ("底模", _step_model),
+            ("LoRA", _step_lora),
+            ("ControlNet", _step_controlnet),
+            ("控制图", _step_control_image),
+            ("VAE", _step_vae),
+            ("批量数量", _step_batch),
+            ("种子", _step_seed),
+            ("采样器", _step_scheduler),
+            ("图生图强度", _step_strength),
+            ("放大", _step_upscale),
+            ("ADetailer", _step_adetailer),
+            ("确认生成", _step_confirm),
+        ],
+        title="本地 SD 生成（可回退）",
+    )
+    if cfg is None:
+        return
+
+    PROMPT = cfg["提示词"]
+    NEGATIVE_PROMPT = cfg["负面提示词"]
+    model_path = cfg["底模"]
+    sdxl = is_sdxl_model(model_path)
+    gen_width, gen_height = (WIDTH_SDXL, HEIGHT_SDXL) if sdxl else (WIDTH, HEIGHT)
+    if sdxl:
+        print(
+            f"[OK] SDXL 模式：分辨率 {gen_width}x{gen_height}；"
+            f"将跳过 SD1.5 ControlNet / animevae\n"
+        )
+    selected_loras = cfg["LoRA"]
+    selected_controlnets = cfg["ControlNet"] or []
+    control_image_path = cfg.get("控制图")
+    vae_path = cfg["VAE"]
+    batch_count = cfg["批量数量"]
+    seed_value = cfg["种子"]
+    scheduler_type = cfg["采样器"]
+    strength = cfg["图生图强度"]
+    upscale_size = cfg["放大"]
+    adetailer_mode = cfg["ADetailer"]
 
     if not validate_paths(model_path, selected_loras, selected_controlnets, control_image_path):
         return
 
     device = get_device()
     pipe = load_pipeline(model_path, device, selected_controlnets)
+    vae_path = apply_vae(pipe, vae_path, device)
     setup_scheduler(pipe, scheduler_type)
     optimize_pipeline(pipe, device)
+    clip_skip = resolve_clip_skip(model_path)
+    if clip_skip > 1:
+        print(f"[OK] CLIP Skip = {clip_skip}（animefull/NovelAI 系建议 2）")
 
     print("... 正在加载 Embedding...")
-    load_embedding(pipe, EMB_PATH, device)
+    if sdxl:
+        print("[INFO] SDXL 跳过 SD1.5 Embedding（不兼容）")
+    else:
+        load_embedding(pipe, EMB_PATH, device)
     load_loras(pipe, selected_loras)
 
     control_images = None
     controlnet_scales = None
     if selected_controlnets and control_image_path:
-        control_images = prepare_control_images(control_image_path, selected_controlnets, WIDTH, HEIGHT)
+        preview_dir = os.path.dirname(OUTPUT_NAME) or "."
+        control_images = prepare_control_images(
+            control_image_path,
+            selected_controlnets,
+            gen_width,
+            gen_height,
+            preview_dir=preview_dir,
+        )
         controlnet_scales = get_controlnet_scales(selected_controlnets)
 
     base_seed = resolve_seed(seed_value)
@@ -1368,14 +2935,35 @@ def aigc_generate(prompt: str | None = None) -> None:
             device=device,
             base_seed=base_seed,
             batch_count=batch_count,
-            width=WIDTH,
-            height=HEIGHT,
+            width=gen_width,
+            height=gen_height,
             upscale_size=upscale_size,
             control_images=control_images,
             controlnet_scales=controlnet_scales,
             scheduler_type=scheduler_type,
             strength=strength,
+            clip_skip=clip_skip,
         )
+        if adetailer_mode != "off":
+            fixed_results = []
+            for idx, (img, seed) in enumerate(results, start=1):
+                print(f"... ADetailer 处理第 {idx}/{len(results)} 张 (seed={seed})")
+                fixed_results.append(
+                    (
+                        apply_adetailer(
+                            pipe,
+                            img,
+                            device,
+                            seed,
+                            adetailer_mode,
+                            base_prompt=PROMPT,
+                            clip_skip=clip_skip,
+                        ),
+                        seed,
+                    )
+                )
+            results = fixed_results
+
         save_batch_results(
             results,
             prompt=PROMPT,
@@ -1384,6 +2972,11 @@ def aigc_generate(prompt: str | None = None) -> None:
             loras=selected_loras,
             controlnet_scales=controlnet_scales,
             scheduler_type=scheduler_type,
+            controlnets=selected_controlnets,
+            control_image_path=control_image_path,
+            control_images=control_images,
+            vae_path=vae_path,
+            clip_skip=clip_skip,
         )
         print(f"\n 全部完成，共生成 {len(results)} 张图片")
     except Exception as e:
@@ -1716,7 +3309,108 @@ def tagger_main() -> str | None:
 
     result = tag_image(image_path, model_name=selected_model, 
                       threshold=tag_threshold, character_threshold=char_threshold)
-    return result["tag_string"] if result else None
+    if not result:
+        return None
+
+    try:
+        save_wd_tags_txt(
+            image_path,
+            result,
+            model_name=selected_model,
+            threshold=tag_threshold,
+            character_threshold=char_threshold,
+        )
+    except NavAction:
+        print("[OK] 跳过保存 txt")
+
+    return result["tag_string"]
+
+
+def _resolve_output_path(user_path: str, *, default_file: str, auto_name: str) -> str:
+    """解析保存路径：支持完整文件路径，或仅文件夹（自动用 auto_name）。
+
+    - 空输入 → default_file
+    - 已存在的目录 / 以分隔符结尾 / 无扩展名且不是已有文件 → 当作文件夹，拼上 auto_name
+    - 其他 → 当作完整文件路径
+    """
+    raw = (user_path or "").strip().strip('"').strip("'")
+    if not raw:
+        return default_file
+
+    norm = os.path.abspath(os.path.expanduser(raw))
+    looks_dir = (
+        os.path.isdir(norm)
+        or raw.endswith(("/", "\\"))
+        or (not os.path.splitext(os.path.basename(norm))[1] and not os.path.isfile(norm))
+    )
+    if looks_dir:
+        os.makedirs(norm, exist_ok=True)
+        return os.path.join(norm, auto_name)
+    parent = os.path.dirname(norm)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    return norm
+
+
+def save_wd_tags_txt(
+    image_path: str,
+    result: dict,
+    *,
+    model_name: str,
+    threshold: float,
+    character_threshold: float,
+) -> str | None:
+    """将打标结果保存为与图片同目录的 .txt（默认同名）。返回保存路径或 None。"""
+    tag_string = (result or {}).get("tag_string") or ""
+    if not tag_string:
+        print("[WARN] 无标签可保存")
+        return None
+
+    default_txt = os.path.splitext(image_path)[0] + ".txt"
+    auto_name = os.path.basename(default_txt)
+    print(f"\nTip: 默认保存：{default_txt}")
+    print("Tip: 可填完整文件路径，或只填文件夹绝对路径（自动用同名 .txt）")
+    print(f"Tip: {_NAV_HINT}")
+    ans = _read_line("> 是否保存标签到 txt？(Y/n): ").lower()
+    if ans in ("n", "no", "否"):
+        print("[OK] 未保存 txt")
+        return None
+
+    raw = _read_line(f"> 保存路径/文件夹 (默认 {default_txt}): ")
+    out_path = _resolve_output_path(raw, default_file=default_txt, auto_name=auto_name)
+
+    if os.path.isfile(out_path):
+        overwrite = _read_line("> 文件已存在，是否覆盖？(y/N): ").lower()
+        if overwrite not in ("y", "yes", "是"):
+            print("[OK] 已取消覆盖，未保存")
+            return None
+
+    lines = [
+        f"source: {os.path.abspath(image_path)}",
+        f"model: {model_name}",
+        f"threshold_general: {threshold}",
+        f"threshold_character: {character_threshold}",
+        "",
+        "# character tags",
+    ]
+    for tag, conf in result.get("character") or []:
+        lines.append(f"{tag}, {conf:.4f}")
+    lines.append("")
+    lines.append("# general tags")
+    for tag, conf in result.get("general") or []:
+        lines.append(f"{tag}, {conf:.4f}")
+    lines.append("")
+    lines.append("# prompt (tag_string)")
+    lines.append(tag_string)
+    lines.append("")
+
+    out_dir = os.path.dirname(out_path)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    print(f"[OK] 标签已保存: {out_path}")
+    return out_path
 
 
 # ============================================================
@@ -1801,14 +3495,24 @@ def batch_generate_from_folder() -> None:
 
     # ---- 4. SD 生成设置（只需选一次） ----
     model_path = select_model()
+    if not confirm_sdxl_usage(model_path):
+        return
+    sdxl = is_sdxl_model(model_path)
+    gen_width, gen_height = (WIDTH_SDXL, HEIGHT_SDXL) if sdxl else (WIDTH, HEIGHT)
+    if sdxl:
+        print(
+            f"[OK] SDXL 模式：分辨率 {gen_width}x{gen_height}；"
+            f"将跳过 SD1.5 ControlNet / animevae\n"
+        )
     selected_loras = select_lora()
-    selected_controlnets = select_controlnets()
+    selected_controlnets = [] if sdxl else select_controlnets()
     # 批量模式下不使用 ControlNet 控制图（每张图标签不同）
     if selected_controlnets:
         print("[WARN] 批量模式下 ControlNet 将使用统一控制图")
         control_image_path = select_control_image()
     else:
         control_image_path = None
+    vae_path = None if sdxl else select_vae()
     # 每张源图生成几张
     while True:
         user_input = input(f"> 每张源图生成几张新图 (默认 {BATCH_COUNT}): ").strip()
@@ -1825,8 +3529,8 @@ def batch_generate_from_folder() -> None:
         print("[ERR] 错误: 请输入大于等于 1 的整数")
     scheduler_type = select_scheduler()
     strength = prompt_img2img_strength() if selected_controlnets else 1.0
-    upscale_size = prompt_upscale_size(WIDTH, HEIGHT)
-    enable_adetailer = prompt_adetailer_config()
+    upscale_size = prompt_upscale_size(gen_width, gen_height)
+    adetailer_mode = prompt_adetailer_config()
 
     # ---- 5. 确认信息 ----
     _print_section(" 批量生成确认")
@@ -1838,6 +3542,7 @@ def batch_generate_from_folder() -> None:
     print(f"  放大尺寸: {upscale_size if upscale_size > 0 else '不放大'}")
     print(f"  WD Tagger: {tagger_model}")
     print(f"  SD 模型: {os.path.basename(model_path)}")
+    print(f"  VAE: {os.path.basename(vae_path) if vae_path else '内嵌'}")
     if selected_loras:
         for l in selected_loras:
             print(f"  LoRA: {os.path.basename(l['path'])} x{l['weight']}")
@@ -1852,17 +3557,30 @@ def batch_generate_from_folder() -> None:
 
     device = get_device()
     pipe = load_pipeline(model_path, device, selected_controlnets)
+    vae_path = apply_vae(pipe, vae_path, device)
     setup_scheduler(pipe, scheduler_type)
     optimize_pipeline(pipe, device)
+    clip_skip = resolve_clip_skip(model_path)
+    if clip_skip > 1:
+        print(f"[OK] CLIP Skip = {clip_skip}（animefull/NovelAI 系建议 2）")
 
     print("... 正在加载 Embedding...")
-    load_embedding(pipe, EMB_PATH, device)
+    if sdxl:
+        print("[INFO] SDXL 跳过 SD1.5 Embedding（不兼容）")
+    else:
+        load_embedding(pipe, EMB_PATH, device)
     load_loras(pipe, selected_loras)
 
     control_images = None
     controlnet_scales = None
     if selected_controlnets and control_image_path:
-        control_images = prepare_control_images(control_image_path, selected_controlnets, WIDTH, HEIGHT)
+        control_images = prepare_control_images(
+            control_image_path,
+            selected_controlnets,
+            gen_width,
+            gen_height,
+            preview_dir=output_folder,
+        )
         controlnet_scales = get_controlnet_scales(selected_controlnets)
 
     base_seed = resolve_seed(SEED)
@@ -1901,17 +3619,26 @@ def batch_generate_from_folder() -> None:
                     pipe,
                     device=device,
                     seed=seed,
-                    width=WIDTH,
-                    height=HEIGHT,
+                    width=gen_width,
+                    height=gen_height,
                     upscale_size=upscale_size,
                     control_images=control_images,
                     controlnet_scales=controlnet_scales,
                     strength=strength,
                     prompt=tag_string,
+                    clip_skip=clip_skip,
                 )
 
                 # ADetailer 修复
-                result_img = apply_adetailer(pipe, result_img, device, seed, enable_adetailer)
+                result_img = apply_adetailer(
+                    pipe,
+                    result_img,
+                    device,
+                    seed,
+                    adetailer_mode,
+                    base_prompt=tag_string,
+                    clip_skip=clip_skip,
+                )
 
                 # 7c. 保存
                 out_name = f"{src_name}_gen_{b_idx + 1}.png"
@@ -1921,6 +3648,10 @@ def batch_generate_from_folder() -> None:
                 print(f"  [OK] 已保存: {out_name} ({file_size_mb:.2f} MB)")
 
                 # 保存生成参数
+                # 保存生成参数 + 与成图对应的控制预览
+                preview_paths = _save_control_previews_for_output(
+                    out_path, control_images, selected_controlnets
+                )
                 save_generation_info(
                     out_path,
                     prompt=tag_string,
@@ -1930,6 +3661,10 @@ def batch_generate_from_folder() -> None:
                     controlnet_scales=controlnet_scales,
                     seed=seed,
                     scheduler_type=scheduler_type,
+                    controlnets=selected_controlnets,
+                    control_image_path=control_image_path,
+                    control_preview_paths=preview_paths,
+                    vae_path=vae_path,
                 )
 
                 total_success += 1
@@ -2053,16 +3788,17 @@ def cloud_select_size(model: str = "") -> str:
     for i, (label, _) in enumerate(options):
         print(f"   [{i}] {label}")
     print("=" * 60)
+    print("   Tip: 输入编号后按回车；直接回车 = 默认 [0]")
     while True:
         raw = input(f"> 请选择分辨率 (0-{len(options)-1}, 默认0): ").strip()
         if not raw:
-            print(f"[OK] 使用默认分辨率: {options[0][0]}")
+            print(f"[OK] 使用默认分辨率: {options[0][0]}", flush=True)
             return options[0][1]
         try:
             idx = int(raw)
             if 0 <= idx < len(options):
                 label, size_str = options[idx]
-                print(f"[OK] 已选择分辨率: {label}")
+                print(f"[OK] 已选择分辨率: {label}", flush=True)
                 return size_str
         except ValueError:
             pass
@@ -2246,8 +3982,8 @@ def cloud_generate(
         return []
 
     kind_label = "线稿生图" if kind == "sketch2i" else "文生图"
-    print(f"    {kind_label} | 模型: {CLOUD_IMG_MODEL} | 尺寸: {size} | 数量: {n}")
-    print(f"    正在提交任务...")
+    print(f"    {kind_label} | 模型: {CLOUD_IMG_MODEL} | 尺寸: {size} | 数量: {n}", flush=True)
+    print(f"    正在提交任务到百炼（最长约 30 秒）...", flush=True)
 
     data = json.dumps(body).encode("utf-8")
     req = urllib.request.Request(
@@ -2277,7 +4013,8 @@ def cloud_generate(
     if not task_id:
         print(f"   [ERR] 未获取到 task_id，返回: {submit_result}")
         return []
-    print(f"    任务已提交，task_id: {task_id[:16]}...")
+    print(f"    任务已提交，task_id: {task_id[:16]}...", flush=True)
+    print(f"    开始轮询结果（最多 {300}s）...", flush=True)
 
     # ── 2. 轮询等待结果 ──────────────────────────────────
     poll_url = CLOUD_IMG_TASK_URL.format(task_id=task_id)
@@ -2285,9 +4022,11 @@ def cloud_generate(
     elapsed = 0
     poll_interval = 2  # 每 2 秒轮询一次
 
-    spinner = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
+    spinner = ['|', '/', '-', '\\']
     spin_i = 0
     last_status = ""
+    # 先打一行进度，避免 sleep 期间看起来像卡死
+    print(f"   {spinner[0]} 等待中... 0:00", end="\r", flush=True)
     while elapsed < max_wait:
         time.sleep(poll_interval)
         elapsed += poll_interval
@@ -2519,9 +4258,10 @@ def cloud_aigc_generate(prompt: str | None = None) -> None:
     # 分辨率
     size = cloud_select_size(CLOUD_IMG_MODEL)
 
-    # 生成数量
+    # 生成数量 / 种子（分辨率之后还有两步，避免误以为已卡住）
+    _print_section(" 生成参数（可直接回车用默认）")
     while True:
-        raw_n = input(f"> 生成数量 (1-4, 默认1): ").strip()
+        raw_n = input("> 生成数量 (1-4, 默认1): ").strip()
         if not raw_n:
             n = 1
             break
@@ -2532,7 +4272,7 @@ def cloud_aigc_generate(prompt: str | None = None) -> None:
         except ValueError:
             pass
         print("[ERR] 请输入 1-4 之间的整数")
-    print(f"[OK] 将生成 {n} 张图片")
+    print(f"[OK] 将生成 {n} 张图片", flush=True)
 
     prompt_extend = False
     seed = -1
@@ -2542,12 +4282,14 @@ def cloud_aigc_generate(prompt: str | None = None) -> None:
             seed = int(raw_seed) if raw_seed else -1
         except ValueError:
             seed = -1
+        print(f"[OK] 种子: {seed}", flush=True)
 
     # 输出目录（复用 SD 的输出目录）
     output_dir = os.path.dirname(OUTPUT_NAME)
+    print(f"   输出目录: {output_dir}", flush=True)
     os.makedirs(output_dir, exist_ok=True)
 
-    print(f"\n 正在调用百炼 API，请稍候...")
+    print(f"\n[INFO] 正在调用百炼 API，请稍候（提交约数秒，生成通常 10–60 秒）...", flush=True)
     urls = cloud_generate(
         prompt=use_prompt,
         negative_prompt=use_negative,
@@ -2583,19 +4325,162 @@ def cloud_aigc_generate(prompt: str | None = None) -> None:
 
 
 # ============================================================
+#                      快捷工具（小事一条龙）
+# ============================================================
+def tool_resize_image() -> None:
+    """独立缩放/放大已有图片，不加载 SD 模型。"""
+    _print_section("快捷工具 · 图片缩放")
+    print(f"Tip: {_NAV_HINT}")
+    try:
+        while True:
+            path = _read_line("> 图片路径（拖入即可）: ").strip('"').strip("'")
+            if not path:
+                print("[ERR] 路径不能为空")
+                continue
+            if not os.path.isfile(path):
+                print("[ERR] 文件不存在")
+                continue
+            break
+
+        img = Image.open(path).convert("RGB")
+        w, h = img.size
+        print(f"[OK] 当前尺寸: {w}x{h}")
+        print("模式:")
+        print("  [1] 指定最长边（保持比例，如 1024）")
+        print("  [2] 指定宽高（如 1024x768，可能变形）")
+        print("  [3] 按倍数缩放（如 2）")
+        mode = _read_line("> 选择模式 (1-3, 默认1): ") or "1"
+
+        if mode == "2":
+            raw = _read_line("> 目标宽高 (WIDTHxHEIGHT): ").lower().replace("×", "x")
+            if "x" not in raw:
+                print("[ERR] 格式应为 1024x768")
+                return
+            tw_s, th_s = raw.split("x", 1)
+            tw, th = int(tw_s.strip()), int(th_s.strip())
+            if tw < 16 or th < 16:
+                print("[ERR] 尺寸过小")
+                return
+            out = img.resize((tw, th), Image.Resampling.LANCZOS)
+        elif mode == "3":
+            scale = float(_read_line("> 倍数 (默认 2): ") or "2")
+            if scale <= 0:
+                print("[ERR] 倍数须 > 0")
+                return
+            tw, th = max(1, int(w * scale)), max(1, int(h * scale))
+            out = img.resize((tw, th), Image.Resampling.LANCZOS)
+        else:
+            long_edge = int(_read_line("> 最长边像素 (默认 1024): ") or "1024")
+            if long_edge < 16:
+                print("[ERR] 尺寸过小")
+                return
+            scale = long_edge / float(max(w, h))
+            tw, th = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+            out = img.resize((tw, th), Image.Resampling.LANCZOS)
+
+        print(f"[OK] 缩放结果: {out.size[0]}x{out.size[1]}")
+        overwrite = _read_line("> 是否覆盖原图？(y/N，默认生成新文件): ").lower()
+        if overwrite in ("y", "yes", "是"):
+            out_path = path
+            print(f"[WARN] 将覆盖原图: {out_path}")
+            confirm = _read_line("> 确认覆盖？(y/N): ").lower()
+            if confirm not in ("y", "yes", "是"):
+                print("[OK] 已取消覆盖")
+                return
+        else:
+            base, ext = os.path.splitext(path)
+            auto_name = f"{os.path.basename(base)}_resized{ext or '.png'}"
+            default_out = os.path.join(os.path.dirname(path) or ".", auto_name)
+            print("Tip: 可填完整文件路径，或只填文件夹绝对路径（自动生成 *_resized 文件名）")
+            raw = _read_line(f"> 保存路径/文件夹 (默认 {default_out}): ")
+            out_path = _resolve_output_path(raw, default_file=default_out, auto_name=auto_name)
+            if os.path.abspath(out_path) == os.path.abspath(path):
+                confirm = _read_line("> 输出路径与原图相同，确认覆盖？(y/N): ").lower()
+                if confirm not in ("y", "yes", "是"):
+                    print("[OK] 已取消")
+                    return
+            elif os.path.isfile(out_path):
+                confirm = _read_line(f"> 目标已存在，是否覆盖？(y/N)\n  {out_path}\n> ").lower()
+                if confirm not in ("y", "yes", "是"):
+                    print("[OK] 已取消")
+                    return
+
+        out_dir = os.path.dirname(out_path)
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+        out.save(out_path)
+        print(f"[OK] 已保存 {out.size[0]}x{out.size[1]} -> {out_path}")
+    except NavAction as nav:
+        if nav.action == "cancel":
+            print("[OK] 已取消")
+        else:
+            print("[OK] 已返回")
+    except Exception as e:
+        print(f"[ERR] 缩放失败: {e}")
+
+
+def tool_image_info() -> None:
+    """查看图片基本信息。"""
+    _print_section("快捷工具 · 图片信息")
+    print(f"Tip: {_NAV_HINT}")
+    try:
+        path = _read_line("> 图片路径: ").strip('"').strip("'")
+        if not path or not os.path.isfile(path):
+            print("[ERR] 文件不存在")
+            return
+        img = Image.open(path)
+        print(f"  路径: {path}")
+        print(f"  尺寸: {img.size[0]}x{img.size[1]}")
+        print(f"  模式: {img.mode}")
+        print(f"  格式: {img.format}")
+        print(f"  大小: {os.path.getsize(path) / 1024:.1f} KB")
+    except NavAction:
+        print("[OK] 已取消")
+    except Exception as e:
+        print(f"[ERR] {e}")
+
+
+def quick_tools_menu() -> None:
+    """小事入口：不进完整 SD 流程。"""
+    while True:
+        _print_section("快捷工具")
+        print("  [1] 图片缩放 / 放大（LANCZOS，不加载模型）")
+        print("  [2] 查看图片信息")
+        print("  [3] WD 标签分析（同主菜单 2）")
+        print("  [0] 返回主菜单")
+        print("=" * 60)
+        try:
+            choice = _read_line("> 请选择 (0-3): ", allow_nav=False).strip()
+        except Exception:
+            choice = ""
+        if choice == "1":
+            tool_resize_image()
+        elif choice == "2":
+            tool_image_info()
+        elif choice == "3":
+            tagger_main()
+        elif choice == "0":
+            return
+        else:
+            print("[ERR] 请输入 0-3")
+
+
+# ============================================================
 #                      统一主菜单
 # ============================================================
 def _print_main_menu() -> None:
     print("\n" + "=" * 60)
     print("  AIGC 综合工具")
     print("=" * 60)
-    print("  [1] Stable Diffusion 图片生成（本地）")
+    print("  [1] Stable Diffusion 图片生成（本地，步骤可回退）")
     print("  [2] WD 1.4 Tagger 图片标签分析")
     print("  [3] 先分析标签，再用标签生成图片（本地）")
     print("  [4] 批量生成（文件夹 → 分析标签 → 生成新图）")
     print(f"  [5] 百炼云端生图（免费额度 · {CLOUD_IMG_MODEL}）")
+    print("  [6] 快捷工具（缩放图片 / 看信息 / 打标）")
     print("  [0] 退出")
     print("=" * 60)
+    print(f"  导航: 多步流程中  {_NAV_HINT}")
 
 
 def main() -> None:
@@ -2603,7 +4488,7 @@ def main() -> None:
     _print_main_menu()
 
     while True:
-        choice = input("\n> 请选择功能 (0-5): ").strip()
+        choice = input("\n> 请选择功能 (0-6): ").strip()
         if choice == "1":
             aigc_generate()
         elif choice == "2":
@@ -2625,11 +4510,13 @@ def main() -> None:
             batch_generate_from_folder()
         elif choice == "5":
             cloud_aigc_generate()
+        elif choice == "6":
+            quick_tools_menu()
         elif choice == "0":
             print("\n 再见！")
             break
         else:
-            print("[ERR] 错误: 请输入 0-5 之间的数字")
+            print("[ERR] 错误: 请输入 0-6 之间的数字")
             continue
 
         # 每次功能执行完毕后重新显示菜单

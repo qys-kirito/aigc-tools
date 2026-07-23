@@ -10,18 +10,18 @@
 
 ### 1. 在 GitHub 创建空仓库
 
-1. 打开 https://github.com/new  
-2. 仓库名例如：`aigc-tools`  
-3. 选 **Public**  
-4. **不要**勾选 README  
+1. 打开 https://github.com/new
+2. 仓库名例如：`aigc-tools`
+3. 选 **Public**
+4. **不要**勾选 README
 5. 创建后记下地址：`https://github.com/你的用户名/aigc-tools.git`
 
 ### 2. 在 PyCharm 里 Push
 
-1. **Git → Manage Remotes…**  
-2. 点 **+**，Name=`origin`，URL=你的 GitHub 地址  
-3. **Git → Push…**（或 Ctrl+Shift+K）  
-4. 首次登录 GitHub 授权  
+1. **Git → Manage Remotes…**
+2. 点 **+**，Name=`origin`，URL=你的 GitHub 地址
+3. **Git → Push…**（或 Ctrl+Shift+K）
+4. 首次登录 GitHub 授权
 
 ### 3. 日常更新
 

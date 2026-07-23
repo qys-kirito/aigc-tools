@@ -1,0 +1,14 @@
+提示词: kamisato ayaka, 1girl, solo, long hair, looking at viewer, blue eyes, blue hair, hair ornament, upper body, masterpiece, best quality
+负面词: EasyNegative,badhandv4, blurry, ugly, deformed,EasyNegativeV2
+模型: anything-v5.safetensors
+LoRA: kamisato ayaka.safetensors (权重=0.8)
+ControlNet: OpenPose
+ControlNet scale: 0.75
+控制图: ayaka_8.png（见 controlnet_openpose_input_web.jpg）
+控制预览: OpenPose 骨架（见 controlnet_openpose_skeleton_web.jpg）
+种子: 4165327690
+采样器: DPMSolverMultistep
+步数: 20
+CFG: 7.0
+分辨率: 768x768
+说明: 方案 B 交付；姿态参考 → OpenPose 预处理 → 成图；叠角色 LoRA 展示可控+角色一致性

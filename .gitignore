@@ -16,6 +16,8 @@ build/
 # 密钥与本地配置（切勿提交）
 .env
 .env.local
+.unity_import_config.json
+.unreal_import_config.json
 *.pem
 *.key
 
@@ -37,6 +39,11 @@ desktop.ini
 *.pth
 *.onnx
 *.bin
+*.tflite
+*.task
+
+# 辅助检测模型目录（ADetailer / MediaPipe，上游公开，按 README 自行下载）
+models/
 
 # ComfyUI / 本地输出目录
 ComfyUI/
@@ -60,3 +67,37 @@ docs/private/
 # 数据库与敏感数据
 *.db
 *.sqlite3
+
+# 数据获取类脚本（爬虫 / 同步 / 下载，不进公开仓库）
+crawler.py
+sync_*.py
+init_starrail_db.py
+insert_verified_dungeons.py
+
+# 爬取的数据与建表 SQL
+schedule_data.csv
+starrail_*.sql
+
+# 崩铁 RAG / 剧情生成相关（效果不佳，已下架）
+bt.py
+bt_log.py
+bt_runtime.py
+rag_engine.py
+advanced_rag_tools.py
+chunk_data.py
+data_schema.py
+db_config.py
+pipeline.py
+llm_client.py
+ollama_client.py
+generate_script.py
+generate_from_plot.py
+generate_writer.py
+voice_style.py
+kb_catalog.py
+kb_chunkers.py
+samples/
+requirements.txt
+
+# 与项目主题无关的本地工具
+c_drive_cleaner.py

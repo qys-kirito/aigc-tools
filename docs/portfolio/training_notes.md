@@ -1,83 +1,83 @@
 # LoRA 训练卡片（神里绫华 / kamisato ayaka）
 
 > 用途：训练可复现记录。  
-> **请从阿里云 PAI 训练日志补全标为 `[待填]` 的字段**（控制台 → 任务详情 / Kohya 配置导出）。
+> **来源：** 权重内嵌 Kohya `ss_*` 元数据（已核对，非猜测）。
 
 ## 1. 基本信息
 
 | 项 | 值 |
 |----|-----|
-| 触发词 | `kamisato ayaka` |
-| 任务类型 | 角色一致性 LoRA（动漫角色） |
-| 训练平台 | 阿里云 PAI |
-| 训练工具 | Kohya_ss |
-| 底模（训练） | anything-v5（需与推理一致） |
-| 底模（推理验证） | anything-v5.safetensors |
-| 数据集规模 | 28 张（首轮）；目标迭代至 50～80 张 |
-| 输出格式 | `.safetensors` |
+| 触发词 | `kamisato ayaka`（`ss_keep_tokens=1`，shuffle 时保留首 token） |
+| 任务类型 | 角色一致性 LoRA（动漫角色，多服装） |
+| 训练工具 | Kohya / sd-scripts（`networks.lora`） |
+| 底模（训练） | **`animefull-latest.ckpt`**（`ss_sd_model_name`；**不是** anything-v5） |
+| VAE（训练） | `animefull-latest.vae.pt` |
+| 底模（推理建议） | 优先同系 `animefull-latest`；若本地没有，可用 SD1.5 动漫底模做验证，但须写明「训练底模 ≠ 推理底模」 |
+| 数据集 | 3 个子目录，共 **114** 张原图；按 repeat 折合 **538** 张/epoch |
+| 输出名 | `kamisato ayaka`（`.safetensors`） |
 | 本地验证工具 | `AIGC_Unified.py`（diffusers） |
 
-## 2. 超参数（从 PAI / Kohya 回查后填写）
+### 数据目录（`ss_dataset_dirs`）
+
+| 文件夹 | repeats | 张数 |
+|--------|---------|------|
+| `4_kamisato ayaka (springbloom missive)` | 4 | 55 |
+| `5_kamisato ayaka (flawless radiance)` | 5 | 36 |
+| `6_kamisato ayaka (heytea)` | 6 | 23 |
+
+## 2. 超参数（来自 `ss_*`）
 
 | 参数 | 值 | 备注 |
 |------|-----|------|
-| `network_dim` | `[待填]` | 常见起步 16 / 32 |
-| `network_alpha` | `[待填]` | 常取 dim 的一半，如 8 / 16 |
-| 学习率 `unet_lr` / `text_encoder_lr` | `[待填]` | 常见量级 `1e-4` |
-| `optimizer` | `[待填]` | 如 AdamW8bit / Lion |
-| `lr_scheduler` | `[待填]` | 如 cosine / constant |
-| `max_train_epochs` 或 `max_train_steps` | `[待填]` | |
-| `train_batch_size` | `[待填]` | |
-| `resolution` | `[待填]` | 如 512 或 768 |
-| `repeats`（每图重复） | `[待填]` | 小数据集常 10～20 |
-| `mixed_precision` | `[待填]` | fp16 / bf16 |
-| `seed`（训练） | `[待填]` | |
-| 是否训 Text Encoder | `[待填]` | yes / no |
-
-**回查步骤（PAI）：**
-
-1. 打开当时训练任务 → 查看启动命令 / 配置 JSON / 日志开头超参打印  
-2. 若有 `config.toml` 或 Kohya UI 截图，导出到本目录（勿提交含密钥的文件）  
-3. 填完上表后，对外介绍时直接用具体数字
+| `network_dim` | **128** | 偏高，角色强但易过拟合/畸形 |
+| `network_alpha` | **64** | alpha = dim/2 |
+| `unet_lr` / `ss_learning_rate` | **1.7e-4** | |
+| `text_encoder_lr` | **5e-5** | 有训 TE |
+| `optimizer` | AdamW8bit | `bitsandbytes...AdamW8bit` |
+| `lr_scheduler` | `cosine_with_restarts` | warmup 0 |
+| `max_train_steps` | **1350** | |
+| `num_epochs` | **10** | `ss_num_batches_per_epoch=135` |
+| `train_batch_size` | **4** | per device；total batch 4 |
+| `resolution` | **(768, 1024)** | bucket 开启；min 256 / max 1344 |
+| `mixed_precision` | **bf16** | |
+| `seed`（训练） | **31337** | |
+| `clip_skip` | **2** | |
+| `noise_offset` | **0.1** | |
+| `shuffle_caption` | True | |
+| `ss_v2` | False | SD1.5 系 |
 
 ## 3. 数据与打标
 
 | 项 | 说明 |
 |----|------|
-| 来源 | 角色立绘 / 官方或公开二创图（注意版权，仓库只放生成对比，不放数据集） |
-| 预处理 | 裁剪、去水印、尽量统一构图与清晰度 |
-| 打标 | WD14 / 手动校对；触发词固定写入 |
-| 已知问题 | 样本量偏少 → 多角度/多服装不足；首轮画质一般属预期 |
+| 服装覆盖 | 神里绫华·花时来信 / 素袖金螭 / 喜茶联动等官方/联动皮 |
+| 打标 | 含角色名、服装名与 WD 类标签；触发词 `kamisato ayaka` 高频出现 |
+| 已知问题 | dim=128 偏大；多皮混训时单皮一致性需单独评测 |
 
 ## 4. 验证方法（必须公平）
 
-对比规则（缺一不可）：
+对比规则（缺一不可）：同一推理底模、同一 Prompt / Negative、同一 Seed / 采样器 / 步数 / CFG / 分辨率，**唯一变量**是是否加载 `kamisato ayaka.safetensors`（及权重）。操作清单见 [`fair_ab_checklist.md`](fair_ab_checklist.md)。
 
-1. 同一底模：`anything-v5`  
-2. 同一 Prompt、同一 Negative Prompt  
-3. 同一 Seed、同一采样器、步数、CFG、分辨率  
-4. **唯一变量**：是否加载 `kamisato ayaka.safetensors`（及权重）
+> 历史文档曾写「底模 anything-v5 / 28 张」——与元数据不符，以本页为准。
 
-操作清单见 [`fair_ab_checklist.md`](fair_ab_checklist.md)。
+## 5. 结论与迭代
 
-## 5. 首轮结论与迭代计划（约 3 个月）
+元数据已核实：训练底模为 **animefull-latest**，约 114 张、dim 128。用 anything-v5 / oukaStar 做开闭对比时，「无 LoRA 也像」或效果飘，可能来自底模不匹配，不一定是 LoRA 没学到。
 
-**现状：** 开 LoRA 后角色特征可辨，但一致性与细节仍有优化空间（28 张 + 首轮参数）。
+迭代方向：
 
-**迭代方向：**
-
-1. 扩数据至 50～80 张，补多角度 / 表情 / 半身全身  
-2. 网格搜：dim、lr、epoch；用固定 5～10 个 seed 做一致性打分  
-3. 推理侧用 ControlNet（线稿 / OpenPose）提升可控性（游戏管线更相关）  
-4. 记录失败实验（过拟合蜡化、不像脸、服装漂）到本文件「实验记录」节
+1. 推理侧尽量找到 `animefull-latest.ckpt` 做正式 A/B
+2. 若重训：可降 dim（如 32/64）、按单皮拆分或加正则图
+3. 推理侧 ControlNet 提升可控性
+4. 失败实验记入下表
 
 ## 6. 实验记录（按时间追加）
 
 | 日期 | 改动 | 结果 | 备注 |
 |------|------|------|------|
-| 首轮 | 28 张 + Kohya 默认范围 | 特征可辨，细节一般 | 参数待从 PAI 回填 |
-| | | | |
+| 训练任务（元数据） | animefull + dim128 + 114 张混皮 | — | `ss_training_finished_at` ≈ 2023-02 |
+| 2026-07 | 从权重 `ss_*` 回填本卡片 | 纠正「anything-v5 / 28 张」误记 | |
 
 ## 7. 一句话摘要
 
-> PAI + Kohya 训练角色 LoRA（28 张起步，底模 anything-v5）；本地 diffusers 管线做同 seed 开/关对比验证；后续按一致性继续迭代数据与超参。
+> Kohya LoRA（触发词 `kamisato ayaka`）：底模 **animefull-latest.ckpt**，约 114 张三皮混训，dim 128 / alpha 64，1350 steps；公平对比应同底模开闭 LoRA，优先 animefull 而非 anything-v5。

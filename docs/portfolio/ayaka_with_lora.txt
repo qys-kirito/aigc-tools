@@ -1,11 +1,12 @@
 提示词: kamisato ayaka, 1girl, solo, long hair, looking at viewer, blush, bangs, blue eyes, hair ornament, long sleeves, blue hair, hair ribbon, upper body, ponytail, sidelocks, blunt bangs, mole under eye, masterpiece, best quality
 负面词: EasyNegative,badhandv4, blurry, ugly, deformed,EasyNegativeV2
-模型: anything-v5.safetensors
-LoRA: kamisato ayaka.safetensors (权重=1.0)
-ControlNet 强度: 无
+模型: oukaStar_v1.0.safetensors
+VAE: animevae.pt
+LoRA: kamisato ayaka.safetensors (权重=0.5)
+ControlNet: 无
 种子: 4165327690
 采样器: DPMSolverMultistep
 步数: 20
-CFG: 7.0
-分辨率: 768x768
-说明: 公平 A/B 目标参数（与无 LoRA 仅开关不同）。若 jpg 仍为历史图，请按 fair_ab_checklist.md 重新出图后替换。
+CFG: 7
+分辨率: 768x1024
+说明: 公平 A/B；与无 LoRA 仅开关不同；训练底模为 animefull-latest，本轮推理底模为 oukaStar（两轮相同）

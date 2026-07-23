@@ -15,7 +15,7 @@
 
 | 参数 | 建议起点 |
 |------|----------|
-| 底模 | anything-v5（与推理一致） |
+| 底模 | 与目标推理一致；当前权重原训练为 `animefull-latest.ckpt` |
 | network_dim | 32 |
 | network_alpha | 16 |
 | unet_lr | 1e-4 |
@@ -25,20 +25,20 @@
 | epochs | 10～20，出图蜡化则减 |
 | batch | 按显存，宁可小 batch + 累计梯度 |
 
-训完把真实数字写回 [`portfolio/training_notes.md`](portfolio/training_notes.md)。
+训完把真实数字写回 [`training_notes.md`](training_notes.md)。
 
 ## 3. 验收（固定）
 
-用 [`fair_ab_checklist.md`](portfolio/fair_ab_checklist.md) 的 **同一 Prompt + Seed**：
+用 [`fair_ab_checklist.md`](fair_ab_checklist.md) 的 **同一 Prompt + Seed**：
 
-- 无 LoRA / 权重 0.6 / 0.8 / 1.0 各一张  
-- 选「最像且不蜡」的权重作为 portfolio 默认  
+- 无 LoRA / 权重 0.6 / 0.8 / 1.0 各一张
+- 选「最像且不蜡」的权重作为 portfolio 默认
 - 在实验记录表写：过拟合？不像？服装漂？
 
 ## 4. 时间盒
 
-- 扩数据 + 打标：3～5 天  
-- 训练 + 出图验收：1～2 天（含 PAI 排队）  
-- 文档与 GitHub 更新：半天  
+- 扩数据 + 打标：3～5 天
+- 训练 + 出图验收：1～2 天（含 PAI 排队）
+- 文档与 GitHub 更新：半天
 
 不要无限重训；**两轮实验写进 notes 就够面试讲「我会迭代」**。
