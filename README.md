@@ -19,17 +19,18 @@
 ### LoRA 训练经验
 
 - **平台**：阿里云 PAI；**工具**：Kohya_ss
-- **案例**：神里绫华角色 LoRA（触发词 `kamisato ayaka`），约 114 张三皮混训，训练底模 `animefull-latest`
-- **训练记录**：[`docs/portfolio/training_notes.md`](docs/portfolio/training_notes.md)
-- **公平验证**：同底模 / Prompt / Seed 开闭 LoRA，步骤见 [`docs/portfolio/fair_ab_checklist.md`](docs/portfolio/fair_ab_checklist.md)
+- **案例**：神里绫华角色 LoRA（触发词 `kamisato ayaka`），约 114 张三皮混训，训练底模 `animefull-latest` → [`docs/portfolio/ayaka/`](docs/portfolio/ayaka/README.md)
+- **进行中**：木偶桑多涅 LoRA（触发词 `sandrone`）→ [`docs/portfolio/sandrone/`](docs/portfolio/sandrone/README.md)
+- **训练记录（绫华）**：[`docs/portfolio/ayaka/training_notes.md`](docs/portfolio/ayaka/training_notes.md)
+- **公平验证（绫华）**：同底模 / Prompt / Seed 开闭 LoRA，见 [`docs/portfolio/ayaka/fair_ab_checklist.md`](docs/portfolio/ayaka/fair_ab_checklist.md)
 
 ### 效果对比
 
 | 无 LoRA | 有 LoRA（权重 0.5） |
 |---------|---------------------|
-| ![无 LoRA](docs/portfolio/ayaka_without_lora_web.jpg) | ![有 LoRA](docs/portfolio/ayaka_with_lora_web.jpg) |
+| ![无 LoRA](docs/portfolio/ayaka/ayaka_without_lora_web.jpg) | ![有 LoRA](docs/portfolio/ayaka/ayaka_with_lora_web.jpg) |
 
-同底模 `oukaStar` + `animevae`、同 Prompt / Seed `4165327690`，仅开关 LoRA。更多对比与参数见 [`docs/portfolio/`](docs/portfolio/)。
+同底模 `oukaStar` + `animevae`、同 Prompt / Seed `4165327690`，仅开关 LoRA。更多对比与参数见 [`docs/portfolio/ayaka/`](docs/portfolio/ayaka/)。
 
 ### ControlNet 可控生成
 
@@ -39,17 +40,17 @@
 
 | 线稿输入 | 预处理预览 | 成图 |
 |----------|------------|------|
-| ![input](docs/portfolio/controlnet_lineart_input_web.jpg) | ![preprocess](docs/portfolio/controlnet_lineart_preprocess_web.jpg) | ![output](docs/portfolio/controlnet_lineart_output_web.jpg) |
+| ![input](docs/portfolio/ayaka/controlnet_lineart_input_web.jpg) | ![preprocess](docs/portfolio/ayaka/controlnet_lineart_preprocess_web.jpg) | ![output](docs/portfolio/ayaka/controlnet_lineart_output_web.jpg) |
 
-参数见 [`docs/portfolio/controlnet_lineart.txt`](docs/portfolio/controlnet_lineart.txt)。
+参数见 [`docs/portfolio/ayaka/controlnet_lineart.txt`](docs/portfolio/ayaka/controlnet_lineart.txt)。
 
 #### 方案 B · OpenPose
 
 | 参考图 | 骨架预览 | 成图 |
 |--------|----------|------|
-| ![input](docs/portfolio/controlnet_openpose_input_web.jpg) | ![skeleton](docs/portfolio/controlnet_openpose_skeleton_web.jpg) | ![output](docs/portfolio/controlnet_openpose_output_web.jpg) |
+| ![input](docs/portfolio/ayaka/controlnet_openpose_input_web.jpg) | ![skeleton](docs/portfolio/ayaka/controlnet_openpose_skeleton_web.jpg) | ![output](docs/portfolio/ayaka/controlnet_openpose_output_web.jpg) |
 
-参数见 [`docs/portfolio/controlnet_openpose.txt`](docs/portfolio/controlnet_openpose.txt)，清单见 [`docs/portfolio/controlnet_checklist.md`](docs/portfolio/controlnet_checklist.md)。
+参数见 [`docs/portfolio/ayaka/controlnet_openpose.txt`](docs/portfolio/ayaka/controlnet_openpose.txt)，清单见 [`docs/portfolio/ayaka/controlnet_checklist.md`](docs/portfolio/ayaka/controlnet_checklist.md)。
 
 更多对比与复现步骤见 [`docs/portfolio/`](docs/portfolio/)。
 
@@ -88,9 +89,9 @@ copy .env.example .env
 python AIGC_Unified.py
 ```
 
-菜单：`[1]` 本地 SD 生图 · `[2]` WD 1.4 打标 · `[3]` 打标 + 生图 · `[4]` 文件夹批量生成 · `[5]` 百炼云端生图 · `[6]` 快捷工具
+菜单：`[1]` 本地 SD 生图 · `[2]` WD 1.4 打标 · `[3]` 打标 + 生图 · `[4]` 文件夹批量生成 · `[5]` 百炼云端生图 · `[6]` 快捷工具 · `[7]` 批量打标写同名 txt
 
-批量文件夹模式支持 `manifest.jsonl` 断点续跑：已成功的输出会自动跳过。也可用 `python AIGC_Unified.py -h` 查看 CLI 子命令。
+批量文件夹模式支持 `manifest.jsonl` 断点续跑：已成功的输出会自动跳过。也可用 `python AIGC_Unified.py -h` 查看 CLI 子命令（含 `batch-tag`）。
 
 ## 辅助检测模型（`models/`）
 
@@ -113,7 +114,9 @@ python AIGC_Unified.py
 ├── import_to_unreal.py       # AIGC 图导入虚幻
 ├── unity_tools/              # Unity Editor 工具
 ├── requirements-aigc.txt     # AIGC 推理依赖
-├── docs/portfolio/           # 效果对比、训练记录、复现清单
+├── docs/portfolio/           # 作品集索引
+│   ├── ayaka/                # 神里绫华 LoRA 案例
+│   └── sandrone/             # 木偶桑多涅 LoRA（进行中）
 └── .env.example
 ```
 

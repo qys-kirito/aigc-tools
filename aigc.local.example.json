@@ -1,0 +1,12 @@
+{
+  "paths": {
+    "comfyui_root": "F:\\software\\ComfyUI-aki\\ComfyUI-aki-v3\\ComfyUI",
+    "output_dir": "F:\\software\\ComfyUI-aki\\ComfyUI-aki-v3\\ComfyUI\\output",
+    "embeddings_dir": "F:\\software\\ComfyUI-aki\\ComfyUI-aki-v3\\ComfyUI\\models\\embeddings",
+    "vae_dir": "F:\\software\\ComfyUI-aki\\ComfyUI-aki-v3\\ComfyUI\\models\\vae",
+    "controlnet_dir": "F:\\software\\ComfyUI-aki\\ComfyUI-aki-v3\\ComfyUI\\models\\controlnet",
+    "wd_tagger_dir": "F:\\software\\ComfyUI-aki\\ComfyUI-aki-v3\\ComfyUI\\custom_nodes\\ComfyUI-WD14-Tagger\\models",
+    "checkpoints": [],
+    "loras": []
+  }
+}

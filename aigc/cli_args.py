@@ -42,6 +42,43 @@ def build_arg_parser() -> argparse.ArgumentParser:
     tag = sub.add_parser("tag", help="WD 1.4 Tagger 交互打标")
     tag.add_argument("--image", default=None, help="图片路径（省略则交互询问）")
 
+    batch_tag = sub.add_parser(
+        "batch-tag",
+        help="批量 WD 打标：文件夹内图片 → 同名 .txt（Kohya caption）",
+    )
+    batch_tag.add_argument(
+        "--folder",
+        required=True,
+        help="图片文件夹路径（.txt 写在同目录）",
+    )
+    batch_tag.add_argument(
+        "--model",
+        default=None,
+        help="WD 模型名（不含扩展名；默认优先 wd-v1-4-moat-tagger-v2）",
+    )
+    batch_tag.add_argument(
+        "--threshold",
+        type=float,
+        default=0.35,
+        help="一般标签阈值（默认 0.35）",
+    )
+    batch_tag.add_argument(
+        "--character-threshold",
+        type=float,
+        default=0.50,
+        help="角色标签阈值（默认 0.50）",
+    )
+    batch_tag.add_argument(
+        "--trigger",
+        default="",
+        help="触发词，写入 caption 开头（如 sandrone；空则不加）",
+    )
+    batch_tag.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="覆盖已存在的同名 .txt（默认跳过）",
+    )
+
     cloud = sub.add_parser("cloud-generate", help="百炼云端生图交互流程")
     cloud.add_argument("--prompt", default=None, help="提示词（省略则交互询问）")
 

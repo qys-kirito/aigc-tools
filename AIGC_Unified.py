@@ -3580,6 +3580,169 @@ def save_wd_tags_txt(
     return out_path
 
 
+def ensure_caption_trigger(tag_string: str, trigger: str) -> str:
+    """保证触发词在 caption 开头（Kohya keep_tokens 友好）。"""
+    tags = [t.strip() for t in (tag_string or "").split(",") if t.strip()]
+    trig = (trigger or "").strip()
+    if not trig:
+        return ", ".join(tags)
+    trig_l = trig.lower()
+    aliases = {trig_l, f"{trig_l} (genshin impact)"}
+    rest = [t for t in tags if t.lower() not in aliases]
+    return ", ".join([trig] + rest)
+
+
+def batch_tag_folder_to_txt(
+    folder: str,
+    *,
+    model_name: str,
+    threshold: float = 0.35,
+    character_threshold: float = 0.50,
+    trigger: str = "",
+    overwrite: bool = False,
+) -> dict:
+    """批量打标并写入与图片同名的 .txt（纯 caption，供 Kohya）。
+
+    返回 {"ok": int, "skip": int, "fail": int, "total": int}。
+    """
+    image_files = scan_image_files(folder)
+    stats = {"ok": 0, "skip": 0, "fail": 0, "total": len(image_files)}
+    if not image_files:
+        print("[ERR] 文件夹中没有找到图片文件")
+        return stats
+
+    print(f"[OK] 待打标: {len(image_files)} 张 | 模型={model_name}")
+    print(
+        f"     threshold={threshold}, character_threshold={character_threshold}"
+        + (f", trigger={trigger!r}" if trigger.strip() else "")
+    )
+
+    for i, image_path in enumerate(image_files, 1):
+        txt_path = os.path.splitext(image_path)[0] + ".txt"
+        name = os.path.basename(image_path)
+        if os.path.isfile(txt_path) and not overwrite:
+            print(f"[{i}/{len(image_files)}] SKIP {name} (已有 txt)")
+            stats["skip"] += 1
+            continue
+
+        print(f"[{i}/{len(image_files)}] {name} ...", flush=True)
+        tag_str = tag_image_quiet(
+            image_path,
+            model_name=model_name,
+            threshold=threshold,
+            character_threshold=character_threshold,
+        )
+        if not tag_str:
+            print("  [FAIL]")
+            stats["fail"] += 1
+            continue
+
+        caption = ensure_caption_trigger(tag_str, trigger)
+        with open(txt_path, "w", encoding="utf-8") as f:
+            f.write(caption + "\n")
+        print(f"  [OK] {os.path.basename(txt_path)} ({len(caption.split(','))} tags)")
+        stats["ok"] += 1
+
+    print(
+        f"\n[OK] 批量打标完成: ok={stats['ok']} skip={stats['skip']} "
+        f"fail={stats['fail']} / total={stats['total']}"
+    )
+    return stats
+
+
+def batch_tag_folder_main(
+    folder: str | None = None,
+    *,
+    model_name: str | None = None,
+    threshold: float | None = None,
+    character_threshold: float | None = None,
+    trigger: str | None = None,
+    overwrite: bool | None = None,
+) -> dict | None:
+    """批量打标交互/半交互入口。参数齐全时可跳过对应问答。"""
+    _print_section(" 批量打标（文件夹 → 同名 .txt）")
+
+    if not check_onnx_runtime():
+        return None
+    models = get_installed_models()
+    if not models:
+        print("[ERR] 未找到 WD Tagger 模型")
+        return None
+
+    if not folder:
+        folder = input("> 请输入图片文件夹路径: ").strip().replace('"', "").replace("'", "")
+    folder = (folder or "").strip().strip('"').strip("'")
+    if not folder or not os.path.isdir(folder):
+        print(f"[ERR] 文件夹不存在: {folder}")
+        return None
+
+    if model_name and model_name in models:
+        selected = model_name
+    else:
+        preferred = "wd-v1-4-moat-tagger-v2"
+        default_model = preferred if preferred in models else models[0]
+        if len(models) > 1 and model_name is None:
+            print("\n可用 WD Tagger 模型:")
+            for i, m in enumerate(models, 1):
+                mark = " (推荐)" if m == preferred else ""
+                print(f"  {i}. {m}{mark}")
+            default_idx = models.index(default_model) + 1
+            mc = input(f"> 选择模型 (1-{len(models)}, 默认{default_idx}): ").strip()
+            if mc.isdigit() and 1 <= int(mc) <= len(models):
+                selected = models[int(mc) - 1]
+            else:
+                selected = default_model
+        else:
+            selected = default_model if not model_name else models[0]
+            if model_name and model_name not in models:
+                print(f"[WARN] 指定模型不可用 ({model_name})，改用 {selected}")
+
+    tag_thr = 0.35 if threshold is None else float(threshold)
+    char_thr = 0.50 if character_threshold is None else float(character_threshold)
+    if threshold is None:
+        raw = input(f"> 一般标签阈值 (默认 {tag_thr}): ").strip()
+        if raw:
+            try:
+                tag_thr = float(raw)
+            except ValueError:
+                print("[WARN] 无效阈值，使用默认")
+    if character_threshold is None:
+        raw = input(f"> 角色标签阈值 (默认 {char_thr}): ").strip()
+        if raw:
+            try:
+                char_thr = float(raw)
+            except ValueError:
+                print("[WARN] 无效阈值，使用默认")
+
+    if trigger is None:
+        trigger = input("> 触发词写入 caption 开头（可空，如 sandrone）: ").strip()
+    trigger = (trigger or "").strip()
+
+    if overwrite is None:
+        ow = input("> 覆盖已存在的同名 .txt？(y/N): ").strip().lower()
+        overwrite = ow in ("y", "yes", "是")
+    else:
+        overwrite = bool(overwrite)
+
+    n = len(scan_image_files(folder))
+    print(f"\n将处理: {folder}")
+    print(f"  图片约 {n} 张 | 模型 {selected} | thr={tag_thr}/{char_thr}")
+    print(f"  触发词: {trigger or '(无)'} | 覆盖: {overwrite}")
+    confirm = input("\n> 确认开始？(Y/n): ").strip().lower()
+    if confirm in ("n", "no", "否"):
+        print("[OK] 已取消")
+        return None
+
+    return batch_tag_folder_to_txt(
+        folder,
+        model_name=selected,
+        threshold=tag_thr,
+        character_threshold=char_thr,
+        trigger=trigger,
+        overwrite=overwrite,
+    )
+
+
 # ============================================================
 #              批量生成功能（离线工具必备）
 # ============================================================
@@ -4680,6 +4843,7 @@ def _print_main_menu() -> None:
     print("  [4] 批量生成（文件夹 → 分析标签 → 生成新图）")
     print(f"  [5] 百炼云端生图（免费额度 · {CLOUD_IMG_MODEL}）")
     print("  [6] 快捷工具（缩放图片 / 看信息 / 打标）")
+    print("  [7] 批量打标（文件夹 → 同名 .txt，Kohya）")
     print("  [0] 退出")
     print("=" * 60)
     print(f"  导航: 多步流程中  {_NAV_HINT}")
@@ -4718,6 +4882,26 @@ def main(argv: list[str] | None = None) -> None:
             return
         tagger_main()
         return
+    if args.command == "batch-tag":
+        models = get_installed_models() if check_onnx_runtime() else []
+        if not models:
+            print("[ERR] 未找到 WD Tagger 模型或 ONNX Runtime 不可用")
+            return
+        preferred = "wd-v1-4-moat-tagger-v2"
+        model = args.model or (preferred if preferred in models else models[0])
+        if args.model and args.model not in models:
+            print(f"[ERR] 模型不存在: {args.model}")
+            print(f"     可用: {', '.join(models)}")
+            return
+        batch_tag_folder_to_txt(
+            args.folder,
+            model_name=model,
+            threshold=args.threshold,
+            character_threshold=args.character_threshold,
+            trigger=args.trigger or "",
+            overwrite=bool(args.overwrite),
+        )
+        return
     if args.command == "cloud-generate":
         cloud_aigc_generate(prompt=args.prompt)
         return
@@ -4729,7 +4913,7 @@ def _interactive_main_menu() -> None:
     _print_main_menu()
 
     while True:
-        choice = input("\n> 请选择功能 (0-6): ").strip()
+        choice = input("\n> 请选择功能 (0-7): ").strip()
         if choice == "1":
             aigc_generate()
         elif choice == "2":
@@ -4753,11 +4937,13 @@ def _interactive_main_menu() -> None:
             cloud_aigc_generate()
         elif choice == "6":
             quick_tools_menu()
+        elif choice == "7":
+            batch_tag_folder_main()
         elif choice == "0":
             print("\n 再见！")
             break
         else:
-            print("[ERR] 错误: 请输入 0-6 之间的数字")
+            print("[ERR] 错误: 请输入 0-7 之间的数字")
             continue
 
         _print_main_menu()

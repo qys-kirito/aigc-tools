@@ -1,0 +1,22 @@
+{
+  "prompt": "kamisato ayaka, 1girl, solo, masterpiece, best quality",
+  "negative_prompt": "EasyNegative, badhandv4, blurry, ugly, deformed",
+  "model_path": "F:/software/ComfyUI-aki/ComfyUI-aki-v3/ComfyUI/models/checkpoints/oukaStar_v1.0.safetensors",
+  "loras": [
+    {
+      "path": "F:/software/ComfyUI-aki/ComfyUI-aki-v3/ComfyUI/models/loras/kamisato ayaka.safetensors",
+      "weight": 0.5
+    }
+  ],
+  "controlnets": [],
+  "control_image_path": null,
+  "vae_path": "F:/software/ComfyUI-aki/ComfyUI-aki-v3/ComfyUI/models/vae/animevae.pt",
+  "batch_count": 1,
+  "seed": 4165327690,
+  "scheduler": "DPMSolverMultistep",
+  "width": 768,
+  "height": 768,
+  "upscale_size": 0,
+  "adetailer_mode": "off",
+  "clip_skip": 1
+}
