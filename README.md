@@ -33,10 +33,25 @@
 
 ### ControlNet 可控生成
 
-线稿 / 姿态约束构图，再叠角色 LoRA，展示游戏向「可控构图 + 角色一致」。两套方案的成图与参数均在 [`docs/portfolio/`](docs/portfolio/)：
+线稿 / 姿态约束构图，再叠角色 LoRA，展示游戏向「可控构图 + 角色一致」。
 
-- **方案 A · Lineart Anime**：线稿输入 → 预处理 → 成图
-- **方案 B · OpenPose**：参考图 → 骨架预览 → 成图
+#### 方案 A · Lineart Anime
+
+| 线稿输入 | 预处理预览 | 成图 |
+|----------|------------|------|
+| ![input](docs/portfolio/controlnet_lineart_input_web.jpg) | ![preprocess](docs/portfolio/controlnet_lineart_preprocess_web.jpg) | ![output](docs/portfolio/controlnet_lineart_output_web.jpg) |
+
+参数见 [`docs/portfolio/controlnet_lineart.txt`](docs/portfolio/controlnet_lineart.txt)。
+
+#### 方案 B · OpenPose
+
+| 参考图 | 骨架预览 | 成图 |
+|--------|----------|------|
+| ![input](docs/portfolio/controlnet_openpose_input_web.jpg) | ![skeleton](docs/portfolio/controlnet_openpose_skeleton_web.jpg) | ![output](docs/portfolio/controlnet_openpose_output_web.jpg) |
+
+参数见 [`docs/portfolio/controlnet_openpose.txt`](docs/portfolio/controlnet_openpose.txt)，清单见 [`docs/portfolio/controlnet_checklist.md`](docs/portfolio/controlnet_checklist.md)。
+
+更多对比与复现步骤见 [`docs/portfolio/`](docs/portfolio/)。
 
 ## 引擎集成
 
