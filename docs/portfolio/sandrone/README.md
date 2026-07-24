@@ -1,17 +1,17 @@
-# 木偶桑多涅 LoRA（Sandrone）
+# 木偶桑多涅 LoRA
 
-本目录是桑多涅作品集分册。绫华见 [`../ayaka/`](../ayaka/README.md)。
+角色一致性 LoRA（触发词 `sandrone`）的作品集分册。另一个角色绫华见 [`../ayaka/`](../ayaka/README.md)。
 
-跟绫华那套同一套写法：先把**数据与计划参数**记清楚，训完再补真实超参、公平 A/B、ControlNet。
+与绫华分册同一套写法：先记录数据与计划参数，训完再补真实超参、公平对比与 ControlNet 出图。
 
 ## 文档
 
-| 文档 | 用途 |
+| 文档 | 内容 |
 |------|------|
-| [training_notes.md](training_notes.md) | 训练卡片（已填数据；超参等训完回填） |
-| [fair_ab_checklist.md](fair_ab_checklist.md) | 同 Prompt/Seed 开闭 LoRA |
+| [training_notes.md](training_notes.md) | 训练卡片（数据已填，超参待训完回填） |
+| [fair_ab_checklist.md](fair_ab_checklist.md) | 公平对比方法：同 Prompt/Seed 开闭 LoRA |
 | [controlnet_checklist.md](controlnet_checklist.md) | 线稿 / 姿态可控 Demo |
-| [eval_sheet.md](eval_sheet.md) | 一致性打分表 |
+| [eval_sheet.md](eval_sheet.md) | 一致性评测表 |
 
 ## 当前进度
 
@@ -19,9 +19,11 @@
 |----|------|
 | 数据准备（筛图、去 logo、768×1024） | 已完成 |
 | WD1.4 打标 + 冗余清理 | 已完成 |
-| Kohya 训练 | 待你跑 |
+| Kohya 训练 | 进行中 |
 | 公平 A/B 出图 | 待训完补 |
 | ControlNet Demo | 待训完补 |
+
+## 数据集
 
 数据根目录：`F:\AItrain_data`
 
@@ -38,16 +40,14 @@
 |---------|---------|
 | ![无](sandrone_without_lora_web.jpg) | ![有](sandrone_with_lora_web.jpg) |
 
-参数见 `sandrone_without_lora.txt` / `sandrone_with_lora.txt`（模板已放好，出图后改数字）。
+参数见 `sandrone_without_lora.txt` / `sandrone_with_lora.txt`（模板已就位，出图后回填数字）。
 
 ## ControlNet（训完后贴图）
 
-### Lineart / OpenPose
+Lineart / OpenPose 占位：`controlnet_*_web.jpg` + 对应 `.txt`。方法见 [controlnet_checklist.md](controlnet_checklist.md)。
 
-占位：`controlnet_*_web.jpg` + 对应 `.txt`。清单见 [controlnet_checklist.md](controlnet_checklist.md)。
-
-## 要点（先记住这三条）
+## 要点
 
 1. 触发词 `sandrone` 放 caption 开头；Kohya 开 `keep_tokens=1`
-2. 验收必须**同底模、同 Prompt、同 Seed**，只开关 LoRA
-3. 推理尽量用**训练同款底模**；换 Anything / AnyOrangeMix 也能看，但要在笔记里写明「训 ≠ 推」
+2. 验收须同底模、同 Prompt、同 Seed，只开关 LoRA
+3. 推理尽量用训练同款底模；换 Anything / AnyOrangeMix 也能看，但需在笔记注明「训 ≠ 推」

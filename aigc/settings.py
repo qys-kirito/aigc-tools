@@ -53,6 +53,8 @@ class LocalPaths:
         str(_DEFAULT_COMFY_ROOT / "models" / "checkpoints" / "sd_xl_base_1.0.safetensors"),
     ])
     loras: list[str] = field(default_factory=lambda: [
+        # 桑多涅：总 24 epoch，优先 epoch16（000016），比最终档更不易过拟合
+        str(_DEFAULT_COMFY_ROOT / "models" / "loras" / "sandrone_v1-000016.safetensors"),
         str(_DEFAULT_COMFY_ROOT / "models" / "loras" / "kamisato ayaka.safetensors"),
         str(_DEFAULT_COMFY_ROOT / "models" / "loras" / "(v2)nilou-000004.safetensors"),
         str(_DEFAULT_COMFY_ROOT / "models" / "loras" / "hutaonew-v3-v100-000026.safetensors"),

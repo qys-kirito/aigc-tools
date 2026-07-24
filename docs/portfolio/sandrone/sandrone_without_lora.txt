@@ -1,19 +1,20 @@
-底模: 【待填，两轮相同】
-VAE: 【待填】
+底模: anything_v5.safetensors（与训练同款；两轮相同）
+VAE: animevae.pt
 采样器: DPMSolverMultistep
 步数: 20
 CFG / guidance_scale: 7.0
 宽高: 768 x 1024
-Seed: 【待填】
+Seed: 4165327690
+CLIP Skip: 2
 
 Prompt:
-sandrone, 1girl, solo, brown hair, blue eyes, bangs, hair bun, maid headdress, dress, white gloves, looking at viewer, upper body, masterpiece, best quality
+sandrone, 1girl, solo, brown hair, blue eyes, bangs, hair bun, maid headdress, dress, looking at viewer, upper body, portrait, bust shot, hands out of frame, masterpiece, best quality
 
 Negative:
-EasyNegative, badhandv4, blurry, ugly, deformed, EasyNegativeV2
+EasyNegativeV2, badhandv4, blurry, ugly, deformed, bad anatomy, extra fingers, mutated hands
 
 LoRA: 无
 ControlNet: 无
 ADetailer: 关
 
-说明: 公平 A/B · 无 LoRA 对照；有 LoRA 轮见 sandrone_with_lora.txt（仅 LoRA 行不同）
+说明: 公平 A/B · 无 LoRA 对照。正面用 bust + hands out of frame 避开手崩；负面以 EasyNegativeV2 + badhandv4 为主（不再叠 EasyNegative）。有 LoRA 轮见 sandrone_with_lora.txt（仅 LoRA 行不同）。

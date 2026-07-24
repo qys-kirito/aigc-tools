@@ -1,7 +1,7 @@
-# LoRA 训练卡片（木偶桑多涅 / sandrone）
+# 木偶桑多涅 LoRA · 训练卡片
 
-> 数据与打标已落实；**训练超参以 Kohya 跑完后的 `ss_*` / 你回填为准**。  
-> 写法对齐绫华卡片，但先不编造没跑出来的数字。
+> 数据与打标已落实；训练超参以 Kohya 跑完后的 `ss_*` 回填为准。  
+> 写法对齐绫华卡片，未跑出的数字先不填。
 
 ## 1. 基本信息
 
@@ -10,7 +10,7 @@
 | 触发词 | `sandrone`（建议 `keep_tokens=1`） |
 | 任务 | 角色一致性 LoRA（原神「木偶」桑多涅；游戏模组为主 + 少量二创） |
 | 工具 | Kohya / sd-scripts（`networks.lora`） |
-| 底模（训练） | **待填**（候选：`animefull-latest` / `AnyOrangeMix`；选定后勿再改口） |
+| 底模（训练） | **待填**（候选：`animefull-latest` / `AnyOrangeMix`；选定后不再更改） |
 | VAE（训练） | **待填**（随底模；常见 `animevae` / 底模自带） |
 | 底模（推理） | 优先与训练同款；若不同，A/B 文档写清楚 |
 | 数据集 | 2 个子目录，共 **73** 张；按 repeat 折合 **≈778** 张/epoch |
@@ -27,9 +27,9 @@
 
 路径：`F:\AItrain_data\...`
 
-## 2. 计划超参（开训起点，训完改成实绩）
+## 2. 计划超参（开训起点，训完改实绩）
 
-对齐绫华重训建议，**首轮偏保守**（绫华历史 dim128 偏猛）：
+对齐绫华重训建议，首轮偏保守（绫华历史 dim128 偏猛）：
 
 | 参数 | 计划值 | 训完实绩 |
 |------|--------|----------|
@@ -49,7 +49,7 @@
 | `shuffle_caption` | True | |
 | `seed` | 自定并记下 | |
 
-粗算：≈778 张/epoch，batch=4 时大约 **~195 step/epoch**；10 epoch ≈ **2000 steps** 量级。
+粗算：≈778 张/epoch，batch=4 时约 **~195 step/epoch**；10 epoch ≈ **2000 steps** 量级。
 
 ## 3. 数据与打标（已完成）
 
@@ -64,7 +64,7 @@
 ## 4. 验证（训完做）
 
 同底模、同 Prompt/Negative、同 Seed/采样器/步数/CFG/分辨率，**只改 LoRA 有无与权重**。  
-清单：[fair_ab_checklist.md](fair_ab_checklist.md)。
+方法见 [fair_ab_checklist.md](fair_ab_checklist.md)。
 
 ## 5. 实验记录
 
@@ -73,6 +73,6 @@
 | 2026-07-23 | 数据 73 张 + WD 打标清理 | 待训 | 本地 `F:\AItrain_data` |
 | | 首轮 Kohya | | 回填 dim/steps/底模 |
 
-## 6. 一句话
+## 6. 一句话摘要
 
 > 桑多涅 LoRA：触发词 `sandrone`，73 张（游戏 59×12 + 二创 14×5），图已 768×1024；首轮建议 dim32/alpha16，训完用同底模做开闭 LoRA 对比。

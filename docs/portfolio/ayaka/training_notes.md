@@ -1,7 +1,6 @@
-# LoRA 训练卡片（神里绫华 / kamisato ayaka）
+# 神里绫华 LoRA · 训练卡片
 
-> 用途：训练可复现记录。  
-> **来源：** 权重内嵌 Kohya `ss_*` 元数据（已核对，非猜测）。
+> 本页所有超参与数据均来自权重内嵌的 Kohya `ss_*` 元数据（已核对，非猜测），用于训练复现。
 
 ## 1. 基本信息
 
@@ -10,12 +9,12 @@
 | 触发词 | `kamisato ayaka`（`ss_keep_tokens=1`，shuffle 时保留首 token） |
 | 任务类型 | 角色一致性 LoRA（动漫角色，多服装） |
 | 训练工具 | Kohya / sd-scripts（`networks.lora`） |
-| 底模（训练） | **`animefull-latest.ckpt`**（`ss_sd_model_name`；**不是** anything-v5） |
+| 底模（训练） | **`animefull-latest.ckpt`**（`ss_sd_model_name`；非 anything-v5） |
 | VAE（训练） | `animefull-latest.vae.pt` |
-| 底模（推理建议） | 优先同系 `animefull-latest`；若本地没有，可用 SD1.5 动漫底模做验证，但须写明「训练底模 ≠ 推理底模」 |
+| 底模（推理建议） | 优先同系 `animefull-latest`；若本地缺失，可用 SD1.5 动漫底模做验证，但需注明「训练底模 ≠ 推理底模」 |
 | 数据集 | 3 个子目录，共 **114** 张原图；按 repeat 折合 **538** 张/epoch |
 | 输出名 | `kamisato ayaka`（`.safetensors`） |
-| 本地验证工具 | `AIGC_Unified.py`（diffusers） |
+| 验证工具 | `AIGC_Unified.py`（diffusers） |
 
 ### 数据目录（`ss_dataset_dirs`）
 
@@ -50,28 +49,25 @@
 
 | 项 | 说明 |
 |----|------|
-| 服装覆盖 | 神里绫华·花时来信 / 素袖金螭 / 喜茶联动等官方/联动皮 |
+| 服装覆盖 | 神里绫华·花时来信 / 素袖金螭 / 喜茶联动等官方与联动皮 |
 | 打标 | 含角色名、服装名与 WD 类标签；触发词 `kamisato ayaka` 高频出现 |
 | 已知问题 | dim=128 偏大；多皮混训时单皮一致性需单独评测 |
 
-## 4. 验证方法（必须公平）
+## 4. 验证方法
 
 对比规则（缺一不可）：同一推理底模、同一 Prompt / Negative、同一 Seed / 采样器 / 步数 / CFG / 分辨率，**唯一变量**是是否加载 `kamisato ayaka.safetensors`（及权重）。操作清单见 [`fair_ab_checklist.md`](fair_ab_checklist.md)。
 
-> 历史文档曾写「底模 anything-v5 / 28 张」——与元数据不符，以本页为准。
+## 5. 结论与迭代方向
 
-## 5. 结论与迭代
+元数据核实后确认：训练底模为 **animefull-latest**，约 114 张、dim 128。用 anything-v5 / oukaStar 做开闭对比时出现的「无 LoRA 也像」或效果飘，可能来自底模不匹配，不一定是 LoRA 没学到。
 
-元数据已核实：训练底模为 **animefull-latest**，约 114 张、dim 128。用 anything-v5 / oukaStar 做开闭对比时，「无 LoRA 也像」或效果飘，可能来自底模不匹配，不一定是 LoRA 没学到。
+后续迭代：
 
-迭代方向：
+1. 推理侧尽量取得 `animefull-latest.ckpt` 做正式 A/B
+2. 若重训：降 dim（如 32/64）、按单皮拆分或加正则图
+3. 推理侧用 ControlNet 提升可控性
 
-1. 推理侧尽量找到 `animefull-latest.ckpt` 做正式 A/B
-2. 若重训：可降 dim（如 32/64）、按单皮拆分或加正则图
-3. 推理侧 ControlNet 提升可控性
-4. 失败实验记入下表
-
-## 6. 实验记录（按时间追加）
+## 6. 实验记录
 
 | 日期 | 改动 | 结果 | 备注 |
 |------|------|------|------|

@@ -253,7 +253,7 @@ NUM_INFERENCE_STEPS = 20
 GUIDANCE_SCALE = 7
 SEED = -1
 WIDTH = 768
-HEIGHT = 768
+HEIGHT = 1024
 # SDXL 默认分辨率（选中 XL 底模时自动套用；6GB 可改小到 768）
 WIDTH_SDXL = 768
 HEIGHT_SDXL = 768
@@ -327,10 +327,10 @@ ADETAILER_HAND_YOLO = os.path.join(_SCRIPT_DIR, "models", "adetailer", "hand_yol
 ADETAILER_HAND_YOLO_URL = "https://hf-mirror.com/Bingsu/adetailer/resolve/main/hand_yolov8n.pt"
 
 PROMPT = (
-'kamisato ayaka, 1girl, solo, long hair, looking at viewer, blush, bangs, blue eyes, hair ornament, long sleeves, blue hair, hair ribbon, upper body, ponytail, sidelocks, blunt bangs, mole under eye, masterpiece, best quality'
+'sandrone,1girl, art , illustration,solo, brown hair, blue eyes, bangs, hair bun, maid headdress, dress, looking at viewer, upper body, portrait, bust shot, hands out of frame, masterpiece, best quality'
 )
 NEGATIVE_PROMPT = (
-' EasyNegative,badhandv4, blurry, ugly, deformed,EasyNegativeV2,lowres, bad anatomy, worst quality'
+'EasyNegative, badhandv4, blurry, ugly, deformed, EasyNegativeV2'
 )
 SCHEDULER_MAP = {
     "DDPM": DDPMScheduler,

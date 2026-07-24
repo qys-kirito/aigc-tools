@@ -1,12 +1,12 @@
-# ControlNet Demo（桑多涅）
+# ControlNet 可控生成 Demo（桑多涅）
 
-证明：角色 LoRA + 可控生成（线稿 / 姿态），不只是盲抽卡。
+展示角色 LoRA 与可控生成结合：线稿 / 姿态约束构图，再叠角色 LoRA——不只是盲抽卡。
 
 ## 状态
 
-**待训完再做。** 建议最少做 **一个**；有空两个都做。
+**待训完再做。** 建议最少做一个；有时间两个都做。
 
-### 方案 A：Lineart Anime
+### 方案 A · Lineart Anime
 
 1. 准备线稿控制图  
 2. `AIGC_Unified.py`：ControlNet `Lineart Anime`，scale 约 `0.7`  
@@ -20,7 +20,7 @@
 | `controlnet_lineart_output_web.jpg` | 成图 |
 | `controlnet_lineart.txt` | 参数（模板见下） |
 
-### 方案 B：OpenPose
+### 方案 B · OpenPose
 
 同上，ControlNet 换 `OpenPose`，scale 约 `0.75`。落盘 `controlnet_openpose_*`。
 

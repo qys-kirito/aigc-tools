@@ -1,6 +1,6 @@
-# LoRA 重训指南（P1，约 Month 1–2）
+# 下一轮迭代方案
 
-在三个月窗口内，**重训一版**比追求完美更重要。目标：同 seed 下角色一致性明显好于首轮即可。
+在当前窗口内，重训一版比追求完美更重要。目标：同 Seed 下角色一致性明显优于首轮即可。
 
 ## 1. 数据
 
@@ -11,7 +11,7 @@
 | 剔除 | 模糊、遮挡脸、过大水印、风格冲突图 |
 | 打标 | WD14 + 人工：保留触发词 `kamisato ayaka`；校对发色/眼睛/关键饰品 |
 
-## 2. 起步超参（Kohya，可按显存改）
+## 2. 起步超参（Kohya，可按显存调整）
 
 | 参数 | 建议起点 |
 |------|----------|
@@ -25,11 +25,11 @@
 | epochs | 10～20，出图蜡化则减 |
 | batch | 按显存，宁可小 batch + 累计梯度 |
 
-训完把真实数字写回 [`training_notes.md`](training_notes.md)。
+训完后将真实数字回填 [`training_notes.md`](training_notes.md)。
 
-## 3. 验收（固定）
+## 3. 验收
 
-用 [`fair_ab_checklist.md`](fair_ab_checklist.md) 的 **同一 Prompt + Seed**：
+用 [`fair_ab_checklist.md`](fair_ab_checklist.md) 的同一 Prompt + Seed：
 
 - 无 LoRA / 权重 0.6 / 0.8 / 1.0 各一张
 - 选「最像且不蜡」的权重作为 portfolio 默认
@@ -41,4 +41,4 @@
 - 训练 + 出图验收：1～2 天（含 PAI 排队）
 - 文档与 GitHub 更新：半天
 
-不要无限重训；**两轮实验写进 notes 就够面试讲「我会迭代」**。
+两轮实验写进 notes 即可体现迭代能力，无需无限重训。

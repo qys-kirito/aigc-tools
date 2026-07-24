@@ -1,53 +1,50 @@
-# 公平 A/B（桑多涅 LoRA 开 / 关）
+# 公平对比方法（桑多涅 LoRA 开 / 关）
 
-目标：证明 LoRA 有用，不是两张无关好看图。
+目的：证明 LoRA 有用，不是两张无关好看图。
 
 ## 状态
 
-**待训完出图。** 下面参数先当模板；你定底模/Seed 后改掉「待填」，并落盘：
+参数已按「避手 + 精简负面」更新。出图后落盘：
 
 - `sandrone_without_lora_web.jpg` + `sandrone_without_lora.txt`
 - `sandrone_with_lora_web.jpg` + `sandrone_with_lora.txt`
 
 ## 规则（缺一不可）
 
-两轮完全相同：底模、VAE、Prompt、Negative、Seed、采样器、步数、CFG、分辨率。  
-**唯一变量**：是否加载 `sandrone.safetensors`（及权重）。
+两轮完全相同：底模、VAE、Prompt、Negative、Seed、采样器、步数、CFG、分辨率、CLIP Skip。  
+**唯一变量**：是否加载 `sandrone_v1-000016.safetensors`（权重 0.7）。
 
-- 理想：推理底模 = 训练底模  
-- 若没有训练同款：两轮仍须用**同一个** SD1.5 动漫底模，并在 txt 写「训=xxx，推=yyy」  
-- 不要一轮 Anything、一轮 Orange 混比
+- 训练 / 推理底模：`anything_v5`
+- 不应一轮 Anything、一轮别的底模混比
+- 不应只给有 LoRA 那张开 ADetailer
 
-建议先扫权重 **0.6 / 0.8 / 1.0**，选「最像且不蜡」的一档写进作品集（绫华交付用过 0.5，桑多涅可另定）。
-
-## 参数模板（复制后改）
+## 当前固定参数
 
 ```
-底模: 【待填，两轮相同】
-VAE: 【待填】
+底模: anything_v5.safetensors
+VAE: animevae.pt
 采样器: DPMSolverMultistep
 步数: 20
 CFG: 7.0
 宽高: 768 x 1024
-Seed: 【待填，两轮相同】
+Seed: 4165327690
+CLIP Skip: 2
 
 Prompt:
-sandrone, 1girl, solo, brown hair, blue eyes, bangs, hair bun, maid headdress, dress, white gloves, looking at viewer, upper body, masterpiece, best quality
+sandrone, 1girl, solo, brown hair, blue eyes, bangs, hair bun, maid headdress, dress, looking at viewer, upper body, portrait, bust shot, hands out of frame, masterpiece, best quality
 
 Negative:
-EasyNegative, badhandv4, blurry, ugly, deformed, EasyNegativeV2
+EasyNegativeV2, badhandv4, blurry, ugly, deformed, bad anatomy, extra fingers, mutated hands
 
 LoRA: 无
-（有 LoRA 轮改为 sandrone.safetensors，权重=【待填】）
+（有 LoRA 轮: sandrone_v1-000016.safetensors，权重=0.7）
 ```
 
-外貌词可以保留一点（蓝眼/头饰），对比看的是**整体像不像模组角色**，不是「无 LoRA 必须完全不像」。
+相对上一版的改动：正面去掉 `white gloves`；加 `portrait, bust shot, hands out of frame`；负面去掉叠用的 `EasyNegative`，保留 `EasyNegativeV2` + `badhandv4`，并补手部文字负面。
 
-## 用 `AIGC_Unified.py` 怎么做
+## 复现（`AIGC_Unified.py`）
 
-1. 本地 SD 生图 → 固定底模 / VAE / Seed / 上面 Prompt  
-2. A 轮：不选 LoRA，不选 ControlNet，关 ADetailer → 存 without  
-3. B 轮：只加桑多涅 LoRA → 存 with  
-4. 更新两个 `.txt`，把图缩成 `*_web.jpg` 放进本目录  
-
-手崩时：两轮一起改 Prompt（如 `hands out of frame`）或一起换 Seed；**不要**只给有 LoRA 那张开 ADetailer。
+1. 本地 SD 生图 → 上述参数  
+2. A 轮：不选 LoRA → 存 without  
+3. B 轮：只加 `sandrone_v1-000016`，权重 0.7 → 存 with  
+4. 或有 LoRA 轮：`python AIGC_Unified.py local-generate --config presets/sandrone_local.json`（无 LoRA 轮把预设里 `loras` 改成 `[]` 再跑同一 seed）
