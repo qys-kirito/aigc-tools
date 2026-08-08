@@ -1,0 +1,92 @@
+按 **SD1.5 动漫底模 + 角色 LoRA（木偶桑多涅）** 填，阿里云 Kohya 专享版可直接对：
+
+数据已就绪：`F:\AItrain_data`（上传到云端后改成实例里的实际路径）
+
+---
+
+### 1. Source Model（模型来源）
+| 项 | 填 |
+|----|-----|
+| Model Quick Pick | **custom** |
+| Pretrained model | 你上传的 SD1.5 动漫底模路径（候选：`AnyOrangeMix` / `anything-v5` / `animefull-latest`；**训推尽量同款**） |
+| v2 / SDXL | **都不要勾**（SD1.5） |
+
+---
+
+### 2. Folders（目录）
+| 项 | 填 |
+|----|-----|
+| Image folder | 数据集**父目录**（下面直接是两个子文件夹，不要再套一层） |
+| Output folder | 例如 `/root/output/sandrone` |
+| Logging folder | 可空或同输出 |
+| Model output name | `sandrone` |
+
+**当前子文件夹（已建好）：**
+
+| 文件夹 | repeats | 张数 | 说明 |
+|--------|---------|------|------|
+| `12_sandrone` | 12 | 59 | 游戏截图 + 黑底 3D |
+| `5_sandrone art` | 5 | 14 | 二创（权重更低） |
+
+折合 ≈ **778 张/epoch**。
+触发词：`sandrone`（caption 已放最前；`Keep n tokens = 1`）。
+
+> 若不想目录名多带 `art`：可把二创夹改名为 `5_sandrone`（与游戏夹合并命名时注意别重名），或 `5_sandrone (illustration)`。不影响已有 `.txt`。
+
+---
+
+### 3. Parameters（核心，照抄）
+
+A10 **24GB**，可比参考表开大一点 batch。
+
+| 项 | 填 |
+|----|-----|
+| LoRA type | **Standard** |
+| Train batch size | **2** 或 **4**（24G 用 4 通常没问题；OOM 再降） |
+| Epoch | **12** |
+| Max train epoch | **0** |
+| Max train steps | **0**（跟 epoch；粗算 batch4 ≈ 195 step/epoch ×12 ≈ **2300 steps**） |
+| Caption extension | **`.txt`** |
+| Mixed precision | **bf16**（不行就 fp16） |
+| Save every N epochs | **2** 或 **3**（方便挑中间档） |
+| Clip skip | **2** |
+| Max resolution | **768,1024**（数据已是 768×1024） |
+| Enable buckets | **勾选** |
+| Optimizer | **AdamW8bit** |
+| LR Scheduler | **cosine_with_restarts**（或 cosine） |
+| Learning rate | **0.0001**（`1e-4`） |
+| Text Encoder LR | **0.00005**（`5e-5`）；想更稳可先 **不训 TE**（TE LR=0） |
+| Unet LR | **0.0001** |
+| Network Rank (Dimension) | **32** |
+| Network Alpha | **16** |
+| Shuffle caption | **勾选** |
+| Keep n tokens | **1**（保住 `sandrone`） |
+| Noise offset | **0.1** |
+| Gradient checkpointing | 24G 一般 **可不勾**；OOM 再勾 |
+
+其余保持默认即可。
+
+---
+
+### 4. 数据侧（已做完，上云前扫一眼）
+- 每张图旁同名 `.txt`
+- 触发词最前：`sandrone, 1girl, ...`
+- 已去「原神」logo、近重复、错角色二创
+- 分辨率统一 768×1024
+
+---
+
+### 5. 训完本地怎么验
+- 底模：**与训练同款** + 对应 VAE + CLIP Skip **2**
+- 同 Seed：无 LoRA / **0.6 / 0.8 / 1.0** 各一张
+- 蜡化 → 用更早的 epoch 或降权重
+- 清单见仓库：`docs/portfolio/sandrone/fair_ab_checklist.md`
+
+---
+
+**开训前再确认：** 专享版 Kohya **开着就计费**，点 Start 后盯 loss，训完马上关实例。
+步数粗算：`(59×12 + 14×5) / batch_size × epoch` → batch4、epoch12 ≈ **2300**；batch2 则约翻倍。
+
+---
+
+> **v1 快照说明（2026-07-24 回填）：** 本文件为 v1 训练参数原样存档，用于和 v2 迭代对比。v1 实际结果：用户反馈出图质量差，**尚未跑 eval_sheet 正式评测**。主因推断是截图占 91% 训练信号（59×12=708 vs 14×5=70）且无风格分离标签。v2 改动见 `training_notes.md` 实验记录。

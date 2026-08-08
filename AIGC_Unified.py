@@ -90,7 +90,7 @@ with _TritonWarningSuppressor():
     import sys
     import traceback
     from datetime import datetime
-    from typing import Any
+    from typing import Any, Callable
     
     import numpy as np
     import torch
@@ -260,10 +260,8 @@ HEIGHT_SDXL = 768
 # CLIP Skip：与 WebUI / Kohya 同约定。1=最后一层；2=倒数第二层（NovelAI / animefull 训练值）
 # 0 = 按模型名自动（animefull / novelai → 2，其余 → 1）
 CLIP_SKIP = 0
-UPSCALE_SIZE = 0       # 放大目标尺寸（0 = 不放大，直接输出原始尺寸；填 1536 才启用放大）
 BATCH_COUNT = 1
 CONTROLNET_SCALE = 1.0
-IMG2IMG_STRENGTH = 0.55  # 图生图重绘强度 (0.0-1.0), 1.0=完全重绘, 0.0=保持原图
 
 # ======================
 # 显存优化配置
@@ -666,29 +664,6 @@ def prompt_batch_count() -> int:
         print("[ERR] 错误: 请输入大于等于 1 的整数")
 
 
-def prompt_img2img_strength() -> float:
-    """交互式询问图生图重绘强度。"""
-    while True:
-        user_input = _read_line(f"> 请输入图生图重绘强度 (0.0-1.0, 默认 {IMG2IMG_STRENGTH}): ")
-        if not user_input:
-            print(f"[OK] 使用默认重绘强度: {IMG2IMG_STRENGTH}\n")
-            return IMG2IMG_STRENGTH
-        try:
-            strength = float(user_input)
-            if 0.0 <= strength <= 1.0:
-                print(f"[OK] 设置重绘强度为: {strength}")
-                if strength < 0.3:
-                    print("   提示: 较低的值会更多保留原图特征")
-                elif strength > 0.7:
-                    print("   提示: 较高的值会产生更大的变化")
-                print()
-                return strength
-            else:
-                print("[ERR] 错误: 请输入 0.0 到 1.0 之间的数值")
-        except ValueError:
-            print("[ERR] 错误: 请输入有效的数字")
-
-
 def select_scheduler() -> str:
     """交互式选择采样器。"""
     _print_section(" 可用采样器列表:")
@@ -858,8 +833,6 @@ def _is_novelai_clip_layout(keys) -> bool:
 
 def _prune_checkpoint_inplace(checkpoint: dict) -> dict:
     """原地删 EMA/调度器键并修正 CLIP 前缀，避免再复制一份 4GB+ 张量。"""
-    import gc
-
     drop_keys = [
         key
         for key in checkpoint
@@ -906,12 +879,9 @@ def _prepare_single_file_model_path(model_path: str) -> str:
     if not needs_convert:
         if checkpoint is not None:
             del checkpoint
-            import gc
-
             gc.collect()
         return model_path
 
-    import gc
     from safetensors.torch import save_file
 
     print("[INFO] 首次转换 NovelAI/animefull ckpt → 精简 safetensors")
@@ -996,14 +966,10 @@ def _resolve_text_encoder_for_single_file(model_path: str, dtype: torch.dtype) -
         checkpoint = _load_ldm_state_dict(model_path)
         if _CLIP_KEY_STANDARD in checkpoint or _CLIP_KEY_NOVELAI not in checkpoint:
             del checkpoint
-            import gc
-
             gc.collect()
             return None
         text_encoder = _build_text_encoder_from_novelai_state(checkpoint, dtype)
         del checkpoint
-        import gc
-
         gc.collect()
         return text_encoder
 
@@ -1827,7 +1793,7 @@ def prepare_control_images(
     *,
     preview_dir: str | None = None,
 ) -> list[Image.Image]:
-    """预处理控制图。预览文件在 save_batch_results 里按成图文件名对应保存。"""
+    """预处理控制图。预览文件在 _save_control_previews_for_output 里按成图文件名对应保存。"""
     del preview_dir  # 兼容旧调用；正式预览与成图同名保存
     print(f"... 正在预处理控制图: {os.path.basename(control_image_path)}")
     with Image.open(control_image_path) as opened:
@@ -2113,68 +2079,6 @@ def generate_image(
     return image
 
 
-def generate_batch(
-    pipe: Any,
-    *,
-    device: str,
-    base_seed: int,
-    batch_count: int,
-    width: int,
-    height: int,
-    upscale_size: int,
-    control_images: list[Image.Image] | None = None,
-    controlnet_scales: list[float] | None = None,
-    scheduler_type: str = DEFAULT_SCHEDULER_TYPE,
-    strength: float = 1.0,
-    prompt: str | None = None,
-    clip_skip: int = 1,
-) -> list[tuple[Image.Image, int]]:
-    use_random_seed = base_seed == -1
-    results: list[tuple[Image.Image, int]] = []
-
-    print("开始批量生成图片...")
-    print(f"   采样器: {scheduler_type}")
-    print(f"   步数: {NUM_INFERENCE_STEPS} | 引导系数: {GUIDANCE_SCALE} | CLIP Skip: {clip_skip}")
-    if upscale_size and upscale_size > 0 and (width != upscale_size or height != upscale_size):
-        print(f"   尺寸: {width}x{height} -> 放大至 {upscale_size}x{upscale_size}")
-    else:
-        print(f"   尺寸: {width}x{height}（不放大）")
-    print(f"   批量数量: {batch_count}")
-    if prompt:
-        print(f"   提示词: {prompt[:80]}{'...' if len(prompt) > 80 else ''}")
-    if strength < 1.0:
-        print(f"   重绘强度: {strength} (图生图模式)")
-    if control_images:
-        if len(control_images) == 1:
-            print(f"   ControlNet 强度: {controlnet_scales[0]}")
-        else:
-            print(f"   ControlNet 数量: {len(control_images)} | 强度: {controlnet_scales}")
-
-    for batch_index in range(batch_count):
-        seed = next_batch_seed(base_seed, batch_index, use_random_seed)
-        print(f"\n--- 第 {batch_index + 1}/{batch_count} 张 | 种子: {seed} ---")
-
-        image = generate_image(
-            pipe,
-            device=device,
-            seed=seed,
-            width=width,
-            height=height,
-            upscale_size=upscale_size,
-            control_images=control_images,
-            controlnet_scales=controlnet_scales,
-            strength=strength,
-            prompt=prompt,
-            clip_skip=clip_skip,
-        )
-        results.append((image, seed))
-
-        if device == "cuda":
-            torch.cuda.empty_cache()
-
-    return results
-
-
 def save_generation_info(
     output_path: str,
     *,
@@ -2301,56 +2205,6 @@ def _save_control_previews_for_output(
     return saved
 
 
-def save_batch_results(
-    results: list[tuple[Image.Image, int]],
-    *,
-    prompt: str = "",
-    negative_prompt: str = "",
-    model_path: str = "",
-    loras: list[dict] | None = None,
-    controlnet_scales: list[float] | None = None,
-    scheduler_type: str = DEFAULT_SCHEDULER_TYPE,
-    controlnets: list[dict] | None = None,
-    control_image_path: str | None = None,
-    control_images: list[Image.Image] | None = None,
-    vae_path: str | None = None,
-    clip_skip: int = 1,
-    width: int = WIDTH,
-    height: int = HEIGHT,
-    upscale_size: int = 0,
-) -> None:
-    print("\n 正在保存批量结果...")
-    output_paths = build_output_paths(OUTPUT_NAME, len(results))
-    for batch_index, ((image, _seed), output_path) in enumerate(zip(results, output_paths)):
-        atomic_save_image(image, output_path)
-        file_size_mb = os.path.getsize(output_path) / (1024 * 1024)
-        print(f"[OK] [{batch_index + 1}/{len(results)}] {output_path} ({file_size_mb:.2f} MB)")
-
-        preview_paths = _save_control_previews_for_output(output_path, control_images, controlnets)
-
-        # 自动保存生成参数 .txt
-        save_generation_info(
-            output_path,
-            prompt=prompt,
-            negative_prompt=negative_prompt,
-            model_path=model_path,
-            loras=loras or [],
-            controlnet_scales=controlnet_scales,
-            seed=_seed,
-            scheduler_type=scheduler_type,
-            controlnets=controlnets,
-            control_image_path=control_image_path,
-            control_preview_paths=preview_paths,
-            vae_path=vae_path,
-            clip_skip=clip_skip,
-            width=width,
-            height=height,
-            upscale_size=upscale_size,
-            output_width=image.size[0],
-            output_height=image.size[1],
-        )
-
-
 def _ensure_mediapipe_model(model_path: str, url: str) -> str | None:
     """确保 MediaPipe 模型文件存在，缺失则下载。"""
     if os.path.isfile(model_path) and os.path.getsize(model_path) > 0:
@@ -2371,10 +2225,15 @@ def _ensure_mediapipe_model(model_path: str, url: str) -> str | None:
         return None
 
 
+_FACE_DETECTOR_CACHE: dict[tuple[str, float], Any] = {}
+_HAND_LANDMARKER_CACHE: dict[tuple[str, float], Any] = {}
+_YOLO_MODEL_CACHE: dict[str, Any] = {}
+
+
 def detect_faces(
     image: Image.Image, confidence_threshold: float = FACE_DETECTION_CONFIDENCE
 ) -> list[tuple[int, int, int, int]]:
-    """MediaPipe FaceDetector：返回 [(x1, y1, x2, y2), ...]。"""
+    """MediaPipe FaceDetector：返回 [(x1, y1, x2, y2), ...]。检测器按(模型路径,阈值)缓存复用。"""
     model_path = _ensure_mediapipe_model(MEDIAPIPE_FACE_MODEL, MEDIAPIPE_FACE_MODEL_URL)
     if not model_path:
         return []
@@ -2383,17 +2242,19 @@ def detect_faces(
         from mediapipe.tasks import python as mp_python
         from mediapipe.tasks.python import vision
 
-        options = vision.FaceDetectorOptions(
-            base_options=mp_python.BaseOptions(model_asset_path=model_path),
-            min_detection_confidence=confidence_threshold,
-        )
-        detector = vision.FaceDetector.create_from_options(options)
-        try:
-            img_rgb = np.ascontiguousarray(np.array(image.convert("RGB")))
-            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=img_rgb)
-            result = detector.detect(mp_image)
-        finally:
-            detector.close()
+        cache_key = (os.path.abspath(model_path), confidence_threshold)
+        detector = _FACE_DETECTOR_CACHE.get(cache_key)
+        if detector is None:
+            options = vision.FaceDetectorOptions(
+                base_options=mp_python.BaseOptions(model_asset_path=model_path),
+                min_detection_confidence=confidence_threshold,
+            )
+            detector = vision.FaceDetector.create_from_options(options)
+            _FACE_DETECTOR_CACHE[cache_key] = detector
+
+        img_rgb = np.ascontiguousarray(np.array(image.convert("RGB")))
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=img_rgb)
+        result = detector.detect(mp_image)
 
         boxes = []
         w, h = image.size
@@ -2438,7 +2299,11 @@ def _detect_hands_yolo(
     try:
         from ultralytics import YOLO
 
-        model = YOLO(model_path)
+        cache_key = os.path.abspath(model_path)
+        model = _YOLO_MODEL_CACHE.get(cache_key)
+        if model is None:
+            model = YOLO(model_path)
+            _YOLO_MODEL_CACHE[cache_key] = model
         arr = np.ascontiguousarray(np.array(image.convert("RGB")))
         results = model.predict(
             arr,
@@ -2487,20 +2352,22 @@ def _detect_hands_mediapipe(
         from mediapipe.tasks import python as mp_python
         from mediapipe.tasks.python import vision
 
-        options = vision.HandLandmarkerOptions(
-            base_options=mp_python.BaseOptions(model_asset_path=model_path),
-            num_hands=4,
-            min_hand_detection_confidence=confidence_threshold,
-            min_hand_presence_confidence=confidence_threshold,
-            min_tracking_confidence=confidence_threshold,
-        )
-        landmarker = vision.HandLandmarker.create_from_options(options)
-        try:
-            img_rgb = np.ascontiguousarray(np.array(image.convert("RGB")))
-            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=img_rgb)
-            result = landmarker.detect(mp_image)
-        finally:
-            landmarker.close()
+        cache_key = (os.path.abspath(model_path), confidence_threshold)
+        landmarker = _HAND_LANDMARKER_CACHE.get(cache_key)
+        if landmarker is None:
+            options = vision.HandLandmarkerOptions(
+                base_options=mp_python.BaseOptions(model_asset_path=model_path),
+                num_hands=4,
+                min_hand_detection_confidence=confidence_threshold,
+                min_hand_presence_confidence=confidence_threshold,
+                min_tracking_confidence=confidence_threshold,
+            )
+            landmarker = vision.HandLandmarker.create_from_options(options)
+            _HAND_LANDMARKER_CACHE[cache_key] = landmarker
+
+        img_rgb = np.ascontiguousarray(np.array(image.convert("RGB")))
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=img_rgb)
+        result = landmarker.detect(mp_image)
 
         boxes = []
         w, h = image.size
@@ -2690,6 +2557,92 @@ def apply_adetailer(
         torch.cuda.empty_cache()
     print("[OK] ADetailer 修复完成\n")
     return result
+
+
+def _generate_save_one(
+    pipe: Any,
+    output_path: str,
+    *,
+    device: str,
+    seed: int,
+    width: int,
+    height: int,
+    upscale_size: int,
+    control_images: list[Image.Image] | None,
+    controlnet_scales: list[float] | None,
+    strength: float,
+    prompt: str | None,
+    clip_skip: int,
+    adetailer_mode: str,
+    negative_prompt: str,
+    model_path: str,
+    loras: list[dict],
+    scheduler_type: str,
+    controlnets: list[dict] | None,
+    control_image_path: str | None,
+    vae_path: str | None,
+    source_image: str | None = None,
+    on_before_adetailer: Callable[[], None] | None = None,
+    on_saved: Callable[[str], None] | None = None,
+) -> Image.Image:
+    """生成单张图片 -> 可选 ADetailer 局部修复 -> 保存图片/控制预览/生成信息(txt+json)。
+
+    on_before_adetailer / on_saved 用于保留各调用点原有的提示打印时机与文案。
+    失败时异常原样向上抛出，由调用方决定失败计数 / manifest 记录方式。
+    """
+    image = generate_image(
+        pipe,
+        device=device,
+        seed=seed,
+        width=width,
+        height=height,
+        upscale_size=upscale_size,
+        control_images=control_images,
+        controlnet_scales=controlnet_scales,
+        strength=strength,
+        prompt=prompt,
+        clip_skip=clip_skip,
+    )
+    if adetailer_mode != "off":
+        if on_before_adetailer:
+            on_before_adetailer()
+        image = apply_adetailer(
+            pipe,
+            image,
+            device,
+            seed,
+            adetailer_mode,
+            base_prompt=prompt or PROMPT,
+            clip_skip=clip_skip,
+        )
+
+    atomic_save_image(image, output_path)
+    if on_saved:
+        on_saved(output_path)
+    preview_paths = _save_control_previews_for_output(output_path, control_images, controlnets)
+    save_generation_info(
+        output_path,
+        prompt=prompt or PROMPT,
+        negative_prompt=negative_prompt,
+        model_path=model_path,
+        loras=loras,
+        controlnet_scales=controlnet_scales,
+        seed=seed,
+        scheduler_type=scheduler_type,
+        controlnets=controlnets,
+        control_image_path=control_image_path,
+        control_preview_paths=preview_paths,
+        vae_path=vae_path,
+        clip_skip=clip_skip,
+        width=width,
+        height=height,
+        upscale_size=upscale_size,
+        output_width=image.size[0],
+        output_height=image.size[1],
+        source_image=source_image,
+    )
+    return image
+
 
 def prompt_upscale_size(gen_width: int, gen_height: int) -> int:
     """交互式询问是否放大及目标尺寸。
@@ -2963,8 +2916,9 @@ def aigc_generate(prompt: str | None = None) -> None:
         seed = next_batch_seed(base_seed, batch_index, use_random_seed)
         print(f"\n--- 第 {batch_index + 1}/{batch_count} 张 | 种子: {seed} ---")
         try:
-            image = generate_image(
+            image = _generate_save_one(
                 pipe,
+                output_path,
                 device=device,
                 seed=seed,
                 width=gen_width,
@@ -2973,43 +2927,19 @@ def aigc_generate(prompt: str | None = None) -> None:
                 control_images=control_images,
                 controlnet_scales=controlnet_scales,
                 strength=strength,
+                prompt=None,
                 clip_skip=clip_skip,
-            )
-            if adetailer_mode != "off":
-                print(f"... ADetailer 处理第 {batch_index + 1}/{batch_count} 张")
-                image = apply_adetailer(
-                    pipe,
-                    image,
-                    device,
-                    seed,
-                    adetailer_mode,
-                    base_prompt=PROMPT,
-                    clip_skip=clip_skip,
-                )
-
-            atomic_save_image(image, output_path)
-            preview_paths = _save_control_previews_for_output(
-                output_path, control_images, selected_controlnets
-            )
-            save_generation_info(
-                output_path,
-                prompt=PROMPT,
+                adetailer_mode=adetailer_mode,
                 negative_prompt=NEGATIVE_PROMPT,
                 model_path=model_path,
                 loras=selected_loras,
-                controlnet_scales=controlnet_scales,
-                seed=seed,
                 scheduler_type=scheduler_type,
                 controlnets=selected_controlnets,
                 control_image_path=control_image_path,
-                control_preview_paths=preview_paths,
                 vae_path=vae_path,
-                clip_skip=clip_skip,
-                width=gen_width,
-                height=gen_height,
-                upscale_size=upscale_size,
-                output_width=image.size[0],
-                output_height=image.size[1],
+                on_before_adetailer=lambda: print(
+                    f"... ADetailer 处理第 {batch_index + 1}/{batch_count} 张"
+                ),
             )
             print(f"[OK] 已保存: {output_path}")
             success_count += 1
@@ -3082,8 +3012,9 @@ def aigc_generate_from_config(cfg: GenerationConfig) -> None:
         seed = next_batch_seed(base_seed, batch_index, use_random_seed)
         print(f"\n--- 第 {batch_index + 1}/{batch_count} 张 | 种子: {seed} ---")
         try:
-            image = generate_image(
+            _generate_save_one(
                 pipe,
+                output_path,
                 device=device,
                 seed=seed,
                 width=gen_width,
@@ -3092,41 +3023,16 @@ def aigc_generate_from_config(cfg: GenerationConfig) -> None:
                 control_images=control_images,
                 controlnet_scales=controlnet_scales,
                 strength=1.0,
+                prompt=None,
                 clip_skip=clip_skip,
-            )
-            if adetailer_mode != "off":
-                image = apply_adetailer(
-                    pipe,
-                    image,
-                    device,
-                    seed,
-                    adetailer_mode,
-                    base_prompt=PROMPT,
-                    clip_skip=clip_skip,
-                )
-            atomic_save_image(image, output_path)
-            preview_paths = _save_control_previews_for_output(
-                output_path, control_images, selected_controlnets
-            )
-            save_generation_info(
-                output_path,
-                prompt=PROMPT,
+                adetailer_mode=adetailer_mode,
                 negative_prompt=NEGATIVE_PROMPT,
                 model_path=model_path,
                 loras=selected_loras,
-                controlnet_scales=controlnet_scales,
-                seed=seed,
                 scheduler_type=scheduler_type,
                 controlnets=selected_controlnets,
                 control_image_path=control_image_path,
-                control_preview_paths=preview_paths,
                 vae_path=vae_path,
-                clip_skip=clip_skip,
-                width=gen_width,
-                height=gen_height,
-                upscale_size=upscale_size,
-                output_width=image.size[0],
-                output_height=image.size[1],
             )
             print(f"[OK] 已保存: {output_path}")
             success_count += 1
@@ -3979,8 +3885,9 @@ def batch_generate_from_folder() -> None:
             seed = next_batch_seed(base_seed, (img_idx + 1) * 1000 + b_idx, use_random_seed)
             print(f"   生成第 {b_idx + 1}/{batch_per_image} 张 (种子: {seed})...")
             try:
-                result_img = generate_image(
+                result_img = _generate_save_one(
                     pipe,
+                    out_path,
                     device=device,
                     seed=seed,
                     width=gen_width,
@@ -3991,43 +3898,18 @@ def batch_generate_from_folder() -> None:
                     strength=strength,
                     prompt=tag_string,
                     clip_skip=clip_skip,
-                )
-                result_img = apply_adetailer(
-                    pipe,
-                    result_img,
-                    device,
-                    seed,
-                    adetailer_mode,
-                    base_prompt=tag_string,
-                    clip_skip=clip_skip,
-                )
-
-                atomic_save_image(result_img, out_path)
-                file_size_mb = os.path.getsize(out_path) / (1024 * 1024)
-                print(f"  [OK] 已保存: {os.path.basename(out_path)} ({file_size_mb:.2f} MB)")
-                preview_paths = _save_control_previews_for_output(
-                    out_path, control_images, selected_controlnets
-                )
-                save_generation_info(
-                    out_path,
-                    prompt=tag_string,
+                    adetailer_mode=adetailer_mode,
                     negative_prompt=NEGATIVE_PROMPT,
                     model_path=model_path,
                     loras=selected_loras,
-                    controlnet_scales=controlnet_scales,
-                    seed=seed,
                     scheduler_type=scheduler_type,
                     controlnets=selected_controlnets,
                     control_image_path=control_image_path,
-                    control_preview_paths=preview_paths,
                     vae_path=vae_path,
-                    clip_skip=clip_skip,
-                    width=gen_width,
-                    height=gen_height,
-                    upscale_size=upscale_size,
-                    output_width=result_img.size[0],
-                    output_height=result_img.size[1],
                     source_image=src_path,
+                    on_saved=lambda p: print(
+                        f"  [OK] 已保存: {os.path.basename(p)} ({os.path.getsize(p) / (1024 * 1024):.2f} MB)"
+                    ),
                 )
                 append_manifest(
                     manifest_path,

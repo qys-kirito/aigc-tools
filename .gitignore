@@ -102,3 +102,20 @@ requirements.txt
 
 # 与项目主题无关的本地工具
 c_drive_cleaner.py
+
+# Transformer / 知识库临时切片（与生图无关，勿公开）
+d__workspace_*.md
+*tmp_chunks*.md
+
+# 视频 / AnimateDiff（本地实验，暂不进公开仓库）
+aigc/video_runner.py
+fetch_motion_adapter.py
+safe_resume_download.py
+presets/*animatediff*.json
+
+# 本机路径硬编码的评测 / 数据重组脚本与结果（本地用）
+aigc/reorg_sandrone_dataset.py
+aigc/run_*_eval.py
+ayaka_animefull_results.json
+sandrone_eval_results.json
+*_eval_results.json

@@ -10,7 +10,8 @@
 | [training_notes.md](training_notes.md) | 训练卡片：底模、超参、数据集（来自权重 `ss_*` 元数据） |
 | [fair_ab_checklist.md](fair_ab_checklist.md) | 公平对比方法：同 Prompt/Seed 开闭 LoRA |
 | [controlnet_checklist.md](controlnet_checklist.md) | ControlNet 可控生成 Demo（Lineart / OpenPose） |
-| [eval_sheet.md](eval_sheet.md) | 多 Prompt 一致性评测（8 条 + 打分） |
+| [eval_sheet.md](eval_sheet.md) / [eval_sheet_v2.md](eval_sheet_v2.md) | 多 Prompt 一致性评测（oukaStar 推理，v2 为重看修订） |
+| [eval_sheet_animefull.md](eval_sheet_animefull.md) | 同 Prompt 换训练底模 `animefull-latest` 推理对照 |
 | [retrain_guide.md](retrain_guide.md) | 下一轮迭代方案 |
 | [fix_checklist.md](fix_checklist.md) | 出图质检与后期修复规范 |
 
