@@ -130,7 +130,7 @@
 2. **光靠触发词在 oukaStar 上几乎没用**（ID8 两边都 1）
 3. 多皮里，素袖金螭这套皮的还原度弱于花时来信（ID6）
 4. 无 LoRA 对 close-up / simple background / 侧视这些指令服从较差
-5. **崩手是底模 + 无 ADetailer 的硬伤，LoRA 反而加重**（ID1/2/4/6/7 有 LoRA 手更烂，因细节更多）——和 sandrone 评测结论一致
+5. **崩手是底模 + 无 ADetailer 的硬伤，LoRA 反而加重**（ID1/2/4/6/7 有 LoRA 手更烂，因细节更多）
 
 **下一轮迭代方向**
 

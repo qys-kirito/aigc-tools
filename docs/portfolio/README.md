@@ -1,13 +1,12 @@
 # AIGC 作品集
 
-这里存放可公开的角色 LoRA 训练记录与可控生成 Demo，每个角色一套，含数据、超参、公平对比与 ControlNet 出图。
+这里存放可公开的角色 LoRA 训练记录与可控生成 Demo，含数据、超参、公平对比与 ControlNet 出图。
 
 ## 角色
 
 | 角色 | 触发词 | 目录 |
 |------|--------|------|
 | 神里绫华（Kamisato Ayaka） | `kamisato ayaka` | [`ayaka/`](ayaka/README.md) |
-| 木偶桑多涅（Sandrone） | `sandrone` | [`sandrone/`](sandrone/README.md) |
 
 ## 通用说明
 

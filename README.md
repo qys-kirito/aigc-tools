@@ -20,9 +20,8 @@
 
 - **平台**：阿里云 PAI；**工具**：Kohya_ss
 - **案例**：神里绫华角色 LoRA（触发词 `kamisato ayaka`），约 114 张三皮混训，训练底模 `animefull-latest` → [`docs/portfolio/ayaka/`](docs/portfolio/ayaka/README.md)
-- **进行中**：木偶桑多涅 LoRA（触发词 `sandrone`）→ [`docs/portfolio/sandrone/`](docs/portfolio/sandrone/README.md)
-- **训练记录（绫华）**：[`docs/portfolio/ayaka/training_notes.md`](docs/portfolio/ayaka/training_notes.md)
-- **公平验证（绫华）**：同底模 / Prompt / Seed 开闭 LoRA，见 [`docs/portfolio/ayaka/fair_ab_checklist.md`](docs/portfolio/ayaka/fair_ab_checklist.md)
+- **训练记录**：[`docs/portfolio/ayaka/training_notes.md`](docs/portfolio/ayaka/training_notes.md)
+- **公平验证**：同底模 / Prompt / Seed 开闭 LoRA，见 [`docs/portfolio/ayaka/fair_ab_checklist.md`](docs/portfolio/ayaka/fair_ab_checklist.md)
 
 ### 效果对比
 
@@ -115,8 +114,7 @@ python AIGC_Unified.py
 ├── unity_tools/              # Unity Editor 工具
 ├── requirements-aigc.txt     # AIGC 推理依赖
 ├── docs/portfolio/           # 作品集索引
-│   ├── ayaka/                # 神里绫华 LoRA 案例
-│   └── sandrone/             # 木偶桑多涅 LoRA（进行中）
+│   └── ayaka/                # 神里绫华 LoRA 案例
 └── .env.example
 ```
 

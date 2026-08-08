@@ -62,6 +62,10 @@ assets/
 # Portfolio 原始大图（README 使用 *_web.jpg；含分册子目录）
 docs/portfolio/**/*.png
 
+# 未完成角色分册（本地保留，暂不公开；对外只展示绫华）
+docs/portfolio/sandrone/
+presets/sandrone*.json
+
 # 求职/面试私有笔记（不公开）
 docs/private/
 

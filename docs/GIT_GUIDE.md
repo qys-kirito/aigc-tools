@@ -3,7 +3,7 @@
 ## 本仓库已完成的步骤
 
 - 已创建 `.gitignore`（排除 `.env`、`.venv`、大模型权重）
-- 已创建 `README.md` 与 `docs/portfolio/`（按角色分册：`ayaka/`、`sandrone/`）
+- 已创建 `README.md` 与 `docs/portfolio/`（当前公开分册：`ayaka/`）
 - 已执行 `git init` 和首次提交（若你在本地看到 `.git` 目录即成功）
 
 ## 你需要做的：推到 GitHub

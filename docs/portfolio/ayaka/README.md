@@ -1,7 +1,6 @@
 # 神里绫华 LoRA
 
-角色一致性 LoRA（触发词 `kamisato ayaka`）的训练记录、公平对比与可控生成 Demo。  
-另一个角色桑多涅见 [`../sandrone/`](../sandrone/README.md)。
+角色一致性 LoRA（触发词 `kamisato ayaka`）的训练记录、公平对比与可控生成 Demo。
 
 ## 文档
 
